@@ -135,6 +135,20 @@ class Hub2014Stream(IOStream):
         return data[self._buffer_idx:n_idx]
 
     async def _poll_loop(self) -> None:
+        failing = False
         while self._open:
-            await self._poll_once()
+            try:
+                await self._poll_once()
+            except (httpx.HTTPError, ValueError) as e:
+                # The hub's small HTTP server times out or returns a garbled
+                # page now and then. The read index is untouched, so the next
+                # poll picks up from the same place; letting the error escape
+                # would end this task and leave us connected but deaf.
+                if not failing:
+                    logger.warning("HUB poll failed, retrying: {!r}", e)
+                failing = True
+            else:
+                if failing:
+                    logger.info("HUB poll recovered")
+                failing = False
             await asyncio.sleep(self.poll_ms / 1000.0)
