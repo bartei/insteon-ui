@@ -381,20 +381,25 @@ class InsteonManager:
         return await control.scene_off(self._require_conn(), self.modem, group)
 
     # --- ALDB ------------------------------------------------------------
+    async def _read_modem(self, modem: Modem) -> DB:
+        """The hub's own links, read until two reads agree: a single one can be wrong."""
+        async with self._fast_poll():
+            return await aldb_service.read_modem_db_stable(self._require_conn(), modem)
+
     @hub_op("long")
     async def read_aldb(self, name: str) -> DB:
         dev = self.get_device(name)
         conn = self._require_conn()
         if isinstance(dev, Modem):
-            return await aldb_service.read_modem_db(conn, dev)
+            return await self._read_modem(dev)
         return await aldb_service.read_device_db(conn, dev)
 
     async def _add_side(self, dev: Device, other: Device, group: int,
                         controller: bool, data) -> int:
         conn = self._require_conn()
         if isinstance(dev, Modem):
-            # a garbled read would mis-count the deletes plan_write sends: agree first
-            dev.db = await aldb_service.read_modem_db_stable(conn, dev)
+            # a garbled read would mis-count the deletes plan_write sends
+            dev.db = await self._read_modem(dev)
             self._autosnapshot({dev.name: dev.db})
             msg = (dev.add_controller_msg(other.address, group) if controller
                    else dev.add_responder_msg(other.address, group, data))
@@ -410,7 +415,7 @@ class InsteonManager:
                            controller: bool) -> int:
         conn = self._require_conn()
         if isinstance(dev, Modem):
-            await aldb_service.read_modem_db(conn, dev)
+            dev.db = await self._read_modem(dev)
             msgs = dev.plan_remove_device(other.address)
             if msgs:
                 self._autosnapshot({dev.name: dev.db})
@@ -454,7 +459,7 @@ class InsteonManager:
         dev = self.get_device(device)
         conn = self._require_conn()
         if isinstance(dev, Modem):
-            await aldb_service.read_modem_db(conn, dev)
+            dev.db = await self._read_modem(dev)
             msgs = dev.plan_remove_device(address)
             if msgs:
                 self._autosnapshot({dev.name: dev.db})
@@ -486,7 +491,7 @@ class InsteonManager:
         dev = self.get_device(device)
         conn = self._require_conn()
         if isinstance(dev, Modem):
-            await aldb_service.read_modem_db(conn, dev)
+            dev.db = await self._read_modem(dev)
             msgs = [dev.delete_first_record_msg(address, group)]
             self._autosnapshot({dev.name: dev.db})
             return await aldb_service.apply_modem_msgs(conn, msgs)
@@ -501,7 +506,8 @@ class InsteonManager:
     @hub_op("long")
     async def discover(self) -> list[dict]:
         known = {str(d.address): name for name, d in self.devices.items()}
-        return await discovery.discover(self._require_conn(), self.modem, known)
+        async with self._fast_poll():
+            return await discovery.discover(self._require_conn(), self.modem, known)
 
     @hub_op("long")
     async def autodiscover(self) -> dict:
@@ -511,7 +517,7 @@ class InsteonManager:
         from ..devices import catalog
         from ..devices.base import Device
         conn = self._require_conn()
-        db = await aldb_service.read_modem_db(conn, self.modem)
+        db = await self._read_modem(self.modem)
         candidates = sorted({str(r.addr) for r in db.get_active_records_as_array()})
         existing = {str(d.address).upper() for d in self.config.devices}
         logger.info("autodiscover: modem DB has {} record(s), {} distinct address(es); "
@@ -545,10 +551,9 @@ class InsteonManager:
     @hub_op("long")
     async def snapshot(self) -> dict[str, DB]:
         """Read the modem ALDB fresh; include each device's last-read ALDB."""
-        conn = self._require_conn()
         dbs: dict[str, DB] = {}
         if self.modem is not None:
-            dbs[self.modem.name] = await aldb_service.read_modem_db(conn, self.modem)
+            dbs[self.modem.name] = await self._read_modem(self.modem)
         for name, dev in self.devices.items():
             if dev is self.modem:
                 continue
@@ -581,7 +586,7 @@ class InsteonManager:
         if modem_db is None:
             return 0
         conn = self._require_conn()
-        await aldb_service.read_modem_db(conn, self.modem)  # snapshot current first
+        self.modem.db = await self._read_modem(self.modem)  # snapshot current first
         self._autosnapshot({self.modem.name: self.modem.db})
         msgs = self.modem.plan_restore(modem_db)
         return await aldb_service.apply_modem_msgs(conn, msgs)
@@ -929,7 +934,7 @@ class InsteonManager:
         dev = self.devices[name]
         try:
             if isinstance(dev, Modem):
-                db = await aldb_service.read_modem_db_stable(conn, dev)
+                db = await self._read_modem(dev)
                 self.raw_dbs[name] = db
                 complete = True
             else:
@@ -1270,8 +1275,8 @@ class InsteonManager:
         total = len(ops)
         written = 0
         if isinstance(dev, Modem):
-            # a garbled read would mis-count the deletes plan_write sends: agree first
-            dev.db = await aldb_service.read_modem_db_stable(conn, dev)
+            # a garbled read would mis-count the deletes plan_write sends
+            dev.db = await self._read_modem(dev)
             self._autosnapshot({dev.name: dev.db})
             # diff against what the hub holds NOW, not the stored baseline (which may
             # be stale or from an earlier garbled read)
@@ -1291,7 +1296,7 @@ class InsteonManager:
             # Re-read the modem so the baseline reflects its ACTUAL state, not an
             # optimistic copy of the working set; what still differs stays pending,
             # and only the changes that really landed count as written.
-            dev.db = await aldb_service.read_modem_db_stable(conn, dev)
+            dev.db = await self._read_modem(dev)
             self.raw_dbs[name] = dev.db
             self.baseline[name] = self._copy_links(worktree.links_from_db(dev.db))
             self._save_raw_dbs()

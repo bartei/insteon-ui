@@ -29,3 +29,10 @@
 - [x] Real hub: Hall Keypad reads 65 records + stop, complete=sane=True, ~54s
 - [x] Real hub: seeded re-read converges instantly (0s)
 - [ ] Real hub via UI: read_all progress bar + ETA advances per record (user to confirm)
+
+## Phase 6 — the modem's own links (done)
+- [x] A read that gave up, or reads that never agree, are an error (`ModemReadError`)
+- [x] Discovery, backup, unlink, remove and the link table use the agreed read
+- [x] `0x75`/`0x59` messages; the simulated hub answers them and can stall
+- [x] `read_modem_memory`, with the GetFirst/GetNext walk as the fallback
+- [x] Real hub (2245), earlier version: four reads of 302 records by address were identical

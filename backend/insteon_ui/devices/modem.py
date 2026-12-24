@@ -21,6 +21,11 @@ class Modem(Device):
     """Insteon PowerLinc Modem / hub PLM."""
 
     model = "modem"
+    #: Address of the first link record in the modem's memory: None = not known yet,
+    #: 0 = this modem can't be read by address (see aldb_service.read_modem_db).
+    memory_top: int | None = None
+    #: reads that found that it can't, or not at the known addresses
+    memory_misses: int = 0
 
     # --- ManageALLLinkRecord builders ------------------------------------
     def make_manage_record_msg(self, control_code: int, record_flags: int, group: int,
@@ -118,6 +123,13 @@ class Modem(Device):
 
     def get_next_all_link_record_msg(self) -> Msg:
         return make_message("GetNextALLLinkRecord")
+
+    def read_memory_msg(self, top: int) -> Msg:
+        """Read the 8-byte link record whose highest address is ``top``."""
+        msg = make_message("ReadMemory")
+        msg.set_byte("memHigh", ((top - 7) >> 8) & 0xFF)
+        msg.set_byte("memLow", (top - 7) & 0xFF)
+        return msg
 
     # --- bulk planners (over the downloaded modem DB) ---------------------
     def plan_remove_device(self, addr: InsteonAddress | str) -> list[Msg]:

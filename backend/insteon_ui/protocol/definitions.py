@@ -75,6 +75,12 @@ _SPECS: dict[str, tuple[Direction, int, int, list[_Field]]] = {
     "ALLLinkCleanupStatusReport": (Direction.FROM_MODEM, 2, 3, [
         ("b", None, 0x02), ("b", "Cmd", 0x58), ("b", "statusByte", 0),
     ]),
+    "DatabaseRecordFound": (Direction.FROM_MODEM, 2, 12, [
+        ("b", None, 0x02), ("b", "Cmd", 0x59),
+        ("b", "memHigh", 0), ("b", "memLow", 0),
+        ("b", "RecordFlags", 0), ("b", "ALLLinkGroup", 0), ("a", "LinkAddr", 0),
+        ("b", "LinkData1", 0), ("b", "LinkData2", 0), ("b", "LinkData3", 0),
+    ]),
     "GetIMInfoReply": (Direction.FROM_MODEM, 2, 9, [
         ("b", None, 0x02), ("b", "Cmd", 0x60), ("a", "IMAddress", 0),
         ("b", "DeviceCategory", 0), ("b", "DeviceSubCategory", 0),
@@ -130,6 +136,10 @@ _SPECS: dict[str, tuple[Direction, int, int, list[_Field]]] = {
         ("b", "controlCode", 0), ("b", "recordFlags", 0), ("b", "ALLLinkGroup", 0),
         ("a", "linkAddress", 0), ("b", "linkData1", 0), ("b", "linkData2", 0),
         ("b", "linkData3", 0), ("b", "ACK/NACK", 0),
+    ]),
+    "ReadMemoryReply": (Direction.FROM_MODEM, 2, 5, [
+        ("b", None, 0x02), ("b", "Cmd", 0x75), ("b", "memHigh", 0), ("b", "memLow", 0),
+        ("b", "ACK/NACK", 0),
     ]),
     "GetIMConfigReply": (Direction.FROM_MODEM, 2, 6, [
         ("b", None, 0x02), ("b", "Cmd", 0x73),
@@ -194,6 +204,9 @@ _SPECS: dict[str, tuple[Direction, int, int, list[_Field]]] = {
         ("b", "controlCode", 0), ("b", "recordFlags", 0), ("b", "ALLLinkGroup", 0),
         ("a", "linkAddress", 0), ("b", "linkData1", 0), ("b", "linkData2", 0),
         ("b", "linkData3", 0),
+    ]),
+    "ReadMemory": (Direction.TO_MODEM, 2, 4, [
+        ("b", None, 0x02), ("b", "Cmd", 0x75), ("b", "memHigh", 0), ("b", "memLow", 0),
     ]),
     "GetIMConfig": (Direction.TO_MODEM, 2, 2, [
         ("b", None, 0x02), ("b", "Cmd", 0x73),

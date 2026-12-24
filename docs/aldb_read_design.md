@@ -67,7 +67,33 @@ streaming reader** that accumulates by offset and stops as soon as the work is d
   `on_record` that calls `_publish_progress` with `current=count`,
   `total=expected_records or count`, `device=name`.
 - Keep outer per-device progress (device i of N) for `read_all`.
-- Modem read unchanged (GetFirst/GetNext is already reliable and fast).
+- The modem's own links are read by memory address (next section).
+
+### The modem's own links: by memory address
+GetFirst/GetNext (`0x69`/`0x6A`) turned out not to be reliable. The modem moves its cursor on
+every GetNext, retries included, and a reply doesn't say which record it is. When the hub stalls
+and then answers the retries together, records get lost, and a late reply can be taken for the
+answer to a later request.
+
+- `02 75 hi lo` asks for the 8 bytes at an address, and the `02 59` reply repeats that address.
+  A late or repeated reply can't be mistaken for another record, and a retry asks for the same
+  one again. pyinsteon reads modems this way too.
+- Records go down from `0x1FFF`, or from `0x3FFF` in a modem with more memory. `0x3FFF` is tried
+  when `0x1FFF` is empty.
+- The end mark is a record with `type & 0x82 == 0`: not in use and not used before.
+- The first time, the first link found must be the one that GetFirst returns. That proves the
+  address is right. `Modem.memory_top` remembers it.
+- Only the role is kept from the flags. The lowest bits can differ from what GetNext reports, and
+  a link in use without the used-before bit (never seen so far) would be ignored by the app.
+- **Fallback:** the GetFirst/GetNext walk, if the list isn't found by address. Reading by address
+  is only given up after three reads in which the modem refused, or its memory didn't hold the
+  list. No answer isn't counted, because it can be a busy hub.
+- **Silence is an error.** A modem that answered by address and then stops isn't walked, and a
+  walk that gets no answer doesn't return the links it has so far: `ModemReadError`.
+- **Two reads must agree** (`read_modem_db_stable`), everywhere. `02 59` has no checksum, and a
+  real hub once sent one with an extra byte inside the link's address. It passed for a link to
+  another device. If no two reads agree, nothing is shown, saved or written. If that happens
+  after a write, the changes stay pending, and the next write compares them with a fresh read.
 
 ### Retire / simplify
 - `read_device_db_robust` and `read_device_db_sequential` (bulk-vs-peek juggling,

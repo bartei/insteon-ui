@@ -39,7 +39,7 @@ def parse_device_aldb_record(msg: Msg) -> tuple[LinkRecord, bool]:
 
 
 def parse_modem_aldb_record(msg: Msg) -> LinkRecord:
-    """Parse an ALLLinkRecordResponse (0x57) record from the modem's own DB."""
+    """Parse a record of the modem's own DB (0x57 or 0x59)."""
     link_type = msg.get_byte("RecordFlags") & 0xFF
     group = msg.get_byte("ALLLinkGroup") & 0xFF
     addr = msg.get_address("LinkAddr")

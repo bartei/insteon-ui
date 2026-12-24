@@ -1,3 +1,5 @@
+import asyncio
+
 import pytest
 
 from insteon_ui.devices import commands, parse
@@ -78,3 +80,33 @@ async def test_modem_manage_and_read(conn):
                               lambda x: x.get_command_number() == 0x57)
     rec = parse.parse_modem_aldb_record(rec_msg)
     assert rec.addr == InsteonAddress("77.88.99") and rec.group == 5
+
+
+async def test_modem_record_read_by_address(conn):
+    c, sim = conn
+    m = Modem("m", "11.11.11")
+    await c.request(m.add_controller_msg("77.88.99", 5),
+                    lambda x: x.get_command_number() == 0x6F)
+    replies = []
+    for top in (0x1FFF, 0x1FF7):
+        found = await c.request(m.read_memory_msg(top), lambda x: x.get_command_number() == 0x59)
+        assert found.get_byte("memHigh") << 8 | found.get_byte("memLow") == top - 7
+        replies.append(parse.parse_modem_aldb_record(found))
+    link, end = replies
+    assert link.addr == InsteonAddress("77.88.99") and link.group == 5 and link.is_valid()
+    assert end.type == 0
+
+
+async def test_stalled_hub_delivers_the_held_replies_together(conn):
+    c, sim = conn
+    m = Modem("m", "11.11.11")
+    got = []
+    c.add_listener(lambda x: got.append(x.get_command_number()))
+    sim.stalled_writes = 2
+    await c.send(m.get_im_info_msg())
+    await c.send(m.get_im_config_msg())
+    await asyncio.sleep(0.01)
+    assert got == []
+    await c.send(m.get_im_info_msg())
+    await asyncio.sleep(0.01)
+    assert got == [0x60, 0x73, 0x60]
