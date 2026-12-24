@@ -33,6 +33,15 @@ changes silently disappeared.
   real state. Failed pokes stay different from `working` and remain **pending**. Modem path
   re-reads after writing and derives baseline the same way.
 - Return `{writes, expected}`; the UI warns when `writes < expected` (partial write).
+- **Add links only if the last read was complete.** A new link goes where the list ends.
+  After an incomplete read that is just the last record that arrived, and a saved list that
+  couldn't be read again may be out of date, so a real link would be overwritten. The same
+  goes for the slot editor. Changing or removing a known record is still allowed, but if
+  the last read failed, the device is read first: the slot can hold another link by now.
+- **Only the user's own changes are pending.** The list a write works with can differ from
+  the baseline: the write read it itself, or the slot editor changed it. `worktree.rebase`
+  first carries the user's changes over to it. Otherwise a link nobody has seen yet would
+  be removed, and one deleted on the device would be added again.
 
 ## Error visibility (user request)
 - Backend: catch-all `Exception` handler returns `{"detail": "<Type>: <msg>"}` (500) and
