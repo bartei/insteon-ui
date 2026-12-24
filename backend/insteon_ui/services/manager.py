@@ -922,9 +922,10 @@ class InsteonManager:
 
         Uses the patient streaming reader (see docs/aldb_read_design.md): it re-kicks
         the dump on silence and stops on the stop record, so a large slow keypad
-        reads to completion instead of hanging up early. Records union with any prior
-        read (seed) so re-reads only converge further. ``on_record(count, offset,
-        is_stop)`` fires per new record for progress."""
+        reads to completion instead of hanging up early. An incomplete list is continued
+        from its saved records (seed). A complete one is read from scratch, or changes
+        made elsewhere would never show, and is only replaced by another complete one.
+        ``on_record(count, offset, is_stop)`` fires per new record for progress."""
         conn = self._require_conn()
         dev = self.devices[name]
         try:
@@ -934,11 +935,17 @@ class InsteonManager:
                 complete = True
             else:
                 prev = self.raw_dbs.get(name)
+                saved = prev is not None and prev.is_sane()
                 seed = ({r.offset: r for r in prev.get_records_as_array()}
-                        if prev is not None else None)
+                        if prev is not None and not saved else None)
                 db, complete = await aldb_service.read_device_db_streaming(
                     conn, dev, seed=seed, on_record=on_record)
-                self.raw_dbs[name] = db  # union of prior + this read
+                if saved and not complete:  # keep the saved list and any edits to it
+                    dev.db = prev
+                    self.read_status[name] = False
+                    return {"name": name, "links": len(self.working.get(name, [])),
+                            "sane": False, "records": prev.get_number_of_records()}
+                self.raw_dbs[name] = db  # with the records of an incomplete prior read
             if complete:  # remember the size for next time's progress + as a hint
                 self.expected_records[name] = db.get_number_of_records()
                 self._save_hints()

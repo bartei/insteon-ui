@@ -63,8 +63,10 @@ streaming reader** that accumulates by offset and stops as soon as the work is d
 - First-ever read has no total → count-up progress with elapsed time.
 
 ### Manager wiring
-- `_read_one` uses the streaming reader with `seed` from `raw_dbs[name]` and an
-  `on_record` that calls `_publish_progress` with `current=count`,
+- `_read_one` uses the streaming reader with `seed` from `raw_dbs[name]` if that list is
+  incomplete. A complete list is read from scratch, so links changed elsewhere show up, and
+  is kept if the new read doesn't complete.
+- Its `on_record` calls `_publish_progress` with `current=count`,
   `total=expected_records or count`, `device=name`.
 - Keep outer per-device progress (device i of N) for `read_all`.
 - Modem read unchanged (GetFirst/GetNext is already reliable and fast).
@@ -98,6 +100,7 @@ insteon_ui.server`). Real-hardware reads only; no writes changed. Safe mode stay
    complete, in one patient read (~50s).
 3. A small device (e.g. a SwitchLinc) completes in a few seconds and is marked
    complete.
-4. Re-read with seed converges instantly (0 new records, still complete).
+4. Re-reading a complete list asks the device again and shows links changed elsewhere;
+   re-reading an incomplete one only needs the missing records.
 5. Progress events advance per record with a moving ETA once `expected_records` known.
 6. `diagnose` reports the real record count, not 0.
