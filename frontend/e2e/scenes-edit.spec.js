@@ -35,6 +35,8 @@ async function openScenes(page) {
 async function pick(page, testid, option) {
   await dlg(page).getByTestId(testid).click()
   await page.getByRole('option', { name: option, exact: true }).click()
+  // the closed list stays in the page while it fades out; a next pick would match its options too
+  await expect(page.getByRole('listbox')).toHaveCount(0)
 }
 
 test('S5 renaming a scene persists', async ({ page }) => {
