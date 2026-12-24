@@ -5,6 +5,7 @@ from __future__ import annotations
 from ..devices import parse
 from ..devices.base import Device
 from ..devices.modem import Modem
+from ..protocol.message import MsgType
 from ..transport.connection import HubConnection
 from . import aldb_service
 
@@ -19,9 +20,14 @@ async def discover(conn: HubConnection, modem: Modem,
 
 
 async def identify(conn: HubConnection, device: Device, timeout: float = 5.0):
-    """Query a device's category/subcategory/firmware/hardware (getId)."""
+    """Query a device's category/subcategory/firmware/hardware (getId).
+
+    Only the device's own ID broadcast counts, not a late one from the previously
+    probed device, nor the group broadcast of someone pressing a button."""
     reply = await conn.request(
         device.get_id_msg(),
-        lambda m: m.get_command_number() == 0x50 and m.is_broadcast(),
+        lambda m: (m.get_command_number() == 0x50 and m.is_of_type(MsgType.BROADCAST)
+                   and m.get_byte("command1") == 0x01
+                   and m.get_addr("fromAddress") == device.address),
         timeout)
     return None if reply is None else parse.parse_device_id(reply)

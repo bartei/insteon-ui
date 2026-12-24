@@ -723,7 +723,9 @@ class InsteonManager:
             # unanswered, i.e. the device is absent, not present.
             reply = await conn.request(
                 dev.ping_msg(),
-                lambda m: m.get_command_number() == 0x50, timeout)
+                lambda m, addr=dev.address: (m.get_command_number() == 0x50
+                                             and m.get_addr("fromAddress") == addr),
+                timeout)
             (kept if reply is not None else removed).append(dc.name)
         self.config.devices = [d for d in self.config.devices if d.name not in removed]
         self._build_devices()
