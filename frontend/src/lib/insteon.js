@@ -103,7 +103,9 @@ export function describeRecord(rec) {
 const DEVICE_ICONS = {
   '2442-222': 'tune',
   '2474D': 'cable',
+  '2474DWH': 'cable',
   '2456D3': 'emoji_objects',
+  '2457D2': 'emoji_objects',
   '2334-232': 'dialpad',
   '2487S': 'dialpad',
   '2477S': 'toggle_on',

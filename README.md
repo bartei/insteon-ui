@@ -182,7 +182,7 @@ from the hub's link database, and **Settings** edits the hub connection from the
 | | Models | Notes |
 |---|---|---|
 | Hub | Insteon Hub 2245 (2014+, HTTP on port 25105); legacy hub (TCP on port 9761) | the 2245 is tested daily on a real network; the legacy transport is ported but untested. No USB/serial PLM support yet |
-| Dimmers | SwitchLinc Dimmer 2477D (and dimmer-compatible modules such as LampLinc 2456D3) | on/off/level, links, LED brightness, key beep |
+| Dimmers | SwitchLinc Dimmer 2477D (and dimmer-compatible modules such as LampLinc 2457D2) | on/off/level, links, LED brightness, key beep |
 | Switches | SwitchLinc Relay 2477S | on/off, links, LED brightness, key beep |
 | Keypads | KeypadLinc 2487S / 2334-232 (6-button) | per-button links, scenes, button LEDs, backlight |
 
@@ -261,5 +261,6 @@ the hub are much easier to act on with the relevant lines from `data/logs/hub-au
 [GPL-3.0-or-later](LICENSE) © Stefano Bertelli.
 
 The protocol layer is derived from [insteon-terminal](https://github.com/pfrommerd/insteon-terminal)
-(public domain). Insteon is a trademark of its respective owner; this project is not affiliated
+(public domain). The product table comes from [pyinsteon](https://github.com/pyinsteon/pyinsteon)
+(MIT). Insteon is a trademark of its respective owner; this project is not affiliated
 with or endorsed by Insteon.
