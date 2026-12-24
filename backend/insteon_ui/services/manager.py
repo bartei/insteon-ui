@@ -67,6 +67,7 @@ class InsteonManager:
         self.baseline: dict[str, list[LogicalLink]] = {}
         self.read_status: dict[str, bool] = {}  # name -> last read was complete
         self.raw_dbs: dict[str, DB] = {}  # accumulated raw ALDB records per device
+        self.stale_lists: set[str] = set()  # raw_dbs that a write found to be outdated
         # name -> record count from the last COMPLETE read; drives the read
         # progress bar total + ETA and acts as a "did we get everything?" hint.
         self.expected_records: dict[str, int] = {}
@@ -404,7 +405,7 @@ class InsteonManager:
                else dev.plan_add_responder(other.address, group, data))
         if ops:
             self._autosnapshot({dev.name: dev.db})
-        return await aldb_service.apply_device_plan(conn, dev, ops)
+        return await self._write_now(dev, ops)
 
     async def _remove_side(self, dev: Device, other: Device, group: int,
                            controller: bool) -> int:
@@ -420,7 +421,7 @@ class InsteonManager:
                else dev.plan_remove_responder(other.address, group))
         if ops:
             self._autosnapshot({dev.name: dev.db})
-        return await aldb_service.apply_device_plan(conn, dev, ops)
+        return await self._write_now(dev, ops)
 
     @hub_op("long")
     async def link(self, controller: str, responder: str, group: int,
@@ -443,7 +444,7 @@ class InsteonManager:
         ops = dev.plan_set_onlevel_responder(controller_address, group, level, ramp, button)
         if ops:
             self._autosnapshot({dev.name: dev.db})
-        return await aldb_service.apply_device_plan(conn, dev, ops)
+        return await self._write_now(dev, ops)
 
     @hub_op("long")
     async def remove_device_links(self, device: str, address: str) -> int:
@@ -463,7 +464,7 @@ class InsteonManager:
         ops = dev.plan_remove_device(address)
         if ops:
             self._autosnapshot({dev.name: dev.db})
-        return await aldb_service.apply_device_plan(conn, dev, ops)
+        return await self._write_now(dev, ops)
 
     @hub_op("long")
     async def unlink(self, controller: str, responder: str, group: int) -> dict:
@@ -495,7 +496,27 @@ class InsteonManager:
                else dev.plan_remove_responder(address, group))
         if ops:
             self._autosnapshot({dev.name: dev.db})
-        return await aldb_service.apply_device_plan(conn, dev, ops)
+        return await self._write_now(dev, ops)
+
+    async def _write_now(self, dev: Device, ops: list[LinkRecord]) -> int:
+        """Write to a device that was read just before, and save the list it has now. Or the
+        next write would use the old list, and overwrite what this one added."""
+        conn = self._require_conn()
+        n = 0
+        if await aldb_service.check_unused_slots(conn, dev, ops):
+            n = await aldb_service.apply_device_plan(conn, dev, ops)
+        if dev.last_aldb_complete:
+            self.raw_dbs[dev.name] = dev.db
+            self.read_status[dev.name] = True
+            self.stale_lists.discard(dev.name)
+        db = self.raw_dbs.get(dev.name)  # after an incomplete read: still the older one
+        if db is not None:
+            for rec in ops[:n]:
+                db.put_record(rec)
+            self._rebase(dev.name, worktree.links_from_db(db))
+            self._save_raw_dbs()
+            self._save_worktree()
+        return n
 
     # --- discovery -------------------------------------------------------
     @hub_op("long")
@@ -927,6 +948,10 @@ class InsteonManager:
         is_stop)`` fires per new record for progress."""
         conn = self._require_conn()
         dev = self.devices[name]
+        outdated = None
+        if name in self.stale_lists and self.raw_dbs[name].is_sane():
+            # Not a seed for this read. An incomplete list is: read on from there.
+            outdated = self.raw_dbs.pop(name)
         try:
             if isinstance(dev, Modem):
                 db = await aldb_service.read_modem_db_stable(conn, dev)
@@ -942,6 +967,9 @@ class InsteonManager:
             if complete:  # remember the size for next time's progress + as a hint
                 self.expected_records[name] = db.get_number_of_records()
                 self._save_hints()
+            elif outdated is not None:
+                raise ValueError("incomplete read, the saved links were kept")
+            self.stale_lists.discard(name)
             self._save_raw_dbs()  # persist offsets so writes survive a restart
             links = worktree.links_from_db(db)
             self.working[name] = self._copy_links(links)
@@ -953,6 +981,9 @@ class InsteonManager:
             self.read_status[name] = False
             return {"name": name, "links": len(self.working.get(name, [])),
                     "sane": False, "records": 0, "error": str(e)}
+        finally:
+            if outdated is not None and name in self.stale_lists:  # no better list: put it back
+                self.raw_dbs[name] = dev.db = outdated
 
     @hub_op("long")
     async def read_all(self, only: list[str] | None = None) -> dict:
@@ -1066,21 +1097,24 @@ class InsteonManager:
         ordered = ([s for s in slots if is_hub(s) and not is_stop(s)]
                    + [s for s in slots if not is_hub(s) and not is_stop(s)]
                    + [s for s in slots if is_stop(s)])
+        recs = [LinkRecord(
+            int(s["offset"], 16) if isinstance(s["offset"], str) else int(s["offset"]),
+            InsteonAddress(s["addr"]), int(s["type"]), int(s["group"]),
+            [int(x) for x in s["data"]]) for s in ordered]
+        dev.db = db
         written, failed = 0, []
         start = time.monotonic()
         async with self._fast_poll():
-            for i, s in enumerate(ordered):
-                offset = int(s["offset"], 16) if isinstance(s["offset"], str) else int(s["offset"])
-                rec = LinkRecord(offset, InsteonAddress(s["addr"]), int(s["type"]),
-                                 int(s["group"]), [int(x) for x in s["data"]])
-                if await aldb_service.apply_device_plan(conn, dev, [rec], retries=5, timeout=3.0):
+            answered = await self._check_saved_list(dev, recs)
+            for i, (s, rec) in enumerate(zip(ordered, recs, strict=True)):
+                if answered and await aldb_service.apply_device_plan(
+                        conn, dev, [rec], retries=5, timeout=3.0):
                     db.put_record(rec)
                     written += 1
                 else:
                     failed.append(s["offset"])
                 self._publish_progress("write", i + 1, len(ordered), name, start)
         self._publish_progress("write", len(ordered), len(ordered), None, start)
-        dev.db = db
         self.raw_dbs[name] = db
         self._save_raw_dbs()
         return {"name": name, "written": written, "expected": len(slots), "failed": failed}
@@ -1230,7 +1264,7 @@ class InsteonManager:
                 n = await self._write_device_links(
                     name, on_progress=lambda i, _t, _b=done, _n=name:
                         self._publish_progress("write", _b + i, grand_total, _n, start))
-                summary.append({"name": name, "writes": n, "expected": pending[name]})
+                summary.append(self._write_result(name, n, pending[name]))
                 audit.info("WRITE {}: {}/{} applied, {} still pending", name, n, pending[name],
                            self.device_pending(name))
                 done += pending[name]
@@ -1255,11 +1289,37 @@ class InsteonManager:
         audit.info("WRITE {}: {}/{} applied, {} still pending", name, n, expected,
                    self.device_pending(name))
         self._save_worktree()
-        return {"name": name, "writes": n, "expected": expected}
+        return self._write_result(name, n, expected)
+
+    def _write_result(self, name: str, writes: int, expected: int) -> dict:
+        result = {"name": name, "writes": writes, "expected": expected}
+        if name in self.stale_lists:
+            result["error"] = self._stale_message(name)
+        return result
+
+    @staticmethod
+    def _stale_message(name: str) -> str:
+        return f"the saved links of {name} are outdated or incomplete, read the device again"
+
+    async def _check_saved_list(self, dev: Device, ops: list[LinkRecord]) -> bool:
+        """``check_unused_slots`` for a saved list. An outdated one isn't used again."""
+        if dev.name in self.stale_lists:
+            raise aldb_service.StaleList(self._stale_message(dev.name))
+        try:
+            return await aldb_service.check_unused_slots(self._require_conn(), dev, ops)
+        except aldb_service.StaleList:
+            self.stale_lists.add(dev.name)
+            raise
 
     def device_pending(self, name: str) -> int:
         """How many un-written changes this device has."""
         return len(worktree.diff(self.working.get(name, []), self.baseline.get(name, [])))
+
+    def _rebase(self, name: str, links: list[LogicalLink]) -> None:
+        """The device holds ``links`` now: only the user's own changes stay pending."""
+        self.working[name] = self._copy_links(worktree.rebase(
+            self.working.get(name, []), self.baseline.get(name, []), links))
+        self.baseline[name] = self._copy_links(links)
 
     async def _write_device_links(self, name: str, on_progress=None) -> int:
         dev = self.get_device(name)
@@ -1275,8 +1335,8 @@ class InsteonManager:
             self._autosnapshot({dev.name: dev.db})
             # diff against what the hub holds NOW, not the stored baseline (which may
             # be stale or from an earlier garbled read)
-            self.baseline[name] = self._copy_links(worktree.links_from_db(dev.db))
-            ops = worktree.diff(self.working.get(name, []), self.baseline[name])
+            self._rebase(name, worktree.links_from_db(dev.db))
+            ops = worktree.diff(self.working[name], self.baseline[name])
             total = len(ops)
             # Planned as a whole: the modem's delete can't target a role (see
             # Modem.plan_write), so ops on one (address, group) can't run one by one.
@@ -1297,6 +1357,8 @@ class InsteonManager:
             self._save_raw_dbs()
             remaining = worktree.diff(self.working.get(name, []), self.baseline[name])
             return max(0, total - len(remaining))
+        if name in self.stale_lists:
+            return 0
         # Remote device: writes need each record's real ALDB offset. Reuse the last
         # complete read (persisted across restarts) so we DON'T re-read ~50s every
         # write; only read now if we have no sane copy. (Caller runs us under
@@ -1308,6 +1370,8 @@ class InsteonManager:
             dev.db = await aldb_service.read_device_db(conn, dev)
             self.raw_dbs[name] = dev.db
         self._autosnapshot({dev.name: dev.db})
+        # New links first: they show whether the saved list is still right.
+        ops = sorted(ops, key=lambda op: op["action"] != "add")
         for i, op in enumerate(ops):
             link, act = op["link"], op["action"]
             if act == "add":
@@ -1321,17 +1385,22 @@ class InsteonManager:
                 plan = (dev.plan_remove_controller(link.addr, link.group)
                         if link.controller
                         else dev.plan_remove_responder(link.addr, link.group, link.data[2]))
-            # Apply each poke individually and COMMIT only the records the device
-            # actually ACKed. A failed poke must NOT be absorbed into dev.db/baseline
-            # — it has to stay pending so the user sees it didn't apply and can retry.
-            # Short timeout + more retries: a poke ACK arrives in ~1-2s at fast poll
-            # or is lost, so waiting 10s per miss just made writes crawl; 3s x 5 finds
-            # failures fast AND gives a lossy keypad more chances in the same budget.
-            for rec in plan:
-                if await aldb_service.apply_device_plan(conn, dev, [rec],
-                                                        retries=5, timeout=3.0):
-                    dev.db.put_record(rec)
-                    written += 1
+            try:
+                if not await self._check_saved_list(dev, plan):
+                    plan = []  # no answer: stays pending
+            except aldb_service.StaleList as e:
+                logger.warning("ALDB {}: {}", name, e)
+                break
+            # COMMIT only the records the device confirmed. A failed poke must NOT be
+            # absorbed into dev.db/baseline — it has to stay pending so the user sees it
+            # didn't apply and can retry. Short timeout + more retries: a poke ACK arrives
+            # in ~1-2s at fast poll or is lost, so waiting 10s per miss just made writes
+            # crawl; 3s x 5 finds failures fast AND gives a lossy keypad more chances in
+            # the same budget.
+            n = await aldb_service.apply_device_plan(conn, dev, plan, retries=5, timeout=3.0)
+            for rec in plan[:n]:
+                dev.db.put_record(rec)
+            written += n
             if on_progress:
                 on_progress(i + 1, total)
         if written:

@@ -29,6 +29,8 @@ class Device:
         #: cmd2 of the device's last ALDB NACK-of-direct (e.g. 0xFF = requester
         #: not in its database), or None. Set by the ALDB read service.
         self.last_aldb_nack: int | None = None
+        #: True when the last ALDB read got the whole list.
+        self.last_aldb_complete: bool = False
         #: True when the hub reported the device unreachable (0x5C failure
         #: reports, no records) on the last ALDB read.
         self.last_aldb_unreachable: bool = False

@@ -34,6 +34,47 @@ changes silently disappeared.
   re-reads after writing and derives baseline the same way.
 - Return `{writes, expected}`; the UI warns when `writes < expected` (partial write).
 
+## Appending a link: order and confirmation
+An append is two writes: the new end mark one slot down, then the link over the old end mark.
+- **Stop at the first write that isn't confirmed.** If the new end mark got lost and the link
+  is written anyway, the list has no end mark left.
+- **Only the written device can confirm a write**: a `0x50` ACK for command `0x2F` from its
+  address. Late ACKs from other devices or for other commands don't count.
+- **An append is read back.** `0x2F` is also the read command, and its ACK is the same frame. It
+  doesn't say which request or record it is for. So a late ACK of the read before the write, or
+  a repeated ACK, can hide a lost write. The link is only written once the slot below really
+  holds an end mark, and it only counts once its own slot holds it. No answer means no.
+- **The first end mark ends the list.** If only the link got lost, the list has two end marks.
+  The next append starts from the first one; below it the device would never see the link.
+
+## The saved list can be outdated
+A write plans with the saved list, which can be older than the device's own: a link was added with
+the Set button or by another program. What the app has as the end mark can be a link by now.
+- **Look before overwriting** (`check_unused_slots`): a slot that the app has as free, or as the
+  end mark, is read first. If it holds something else, nothing is written there and the device
+  must be read again. Until then the app writes nothing more with that list, and the next Read
+  starts from scratch. If that read fails, the list and the unwritten changes are kept, and the
+  list still counts as outdated. No answer writes nothing either, but can simply be tried again. A
+  slot that already holds the very link to be written is fine: its ACK got lost the last time.
+- New links are written before changes and removals, so an outdated list is noticed early. The slot
+  editor checks all its slots before the first write.
+- **Direct writes update the saved list**: link, unlink, remove, set level and applying a scene
+  read the device, write, and save the result. The working copy and the baseline follow, and the
+  user's unwritten changes stay pending (`worktree.rebase`).
+
+- **The hub** picks its own slots, and its list is read before every write. The user's changes are
+  carried over to that list, so links the app didn't know aren't deleted.
+
+Not covered: a link that is changed or removed isn't read first. If another program moved links
+around, that slot can hold a different one.
+
+## What still relies on the ACK
+Changing or removing a link, or adding one in a free slot, still relies on the ACK alone. If a
+late or repeated ACK hides a lost write there, the list stays intact, but the app shows a change
+the device doesn't have. Reading the device again doesn't correct that, because records already
+known are kept. The slot editor writes its slots one by one, without the read-back, and goes on
+after a failed one.
+
 ## Error visibility (user request)
 - Backend: catch-all `Exception` handler returns `{"detail": "<Type>: <msg>"}` (500) and
   logs a traceback, instead of an opaque "Internal Server Error".

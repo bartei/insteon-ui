@@ -34,6 +34,11 @@ NACK_REASONS = {
 }
 
 
+class StaleList(ValueError):
+    """The device's link list isn't what the app has: a write could hit a link it doesn't
+    know."""
+
+
 def _is_ack_of_direct(m: Msg) -> bool:
     # 0x50 only: the hub's 0x5C failure report mimics ACK flags but means
     # the device did NOT answer.
@@ -75,6 +80,7 @@ async def read_device_db_streaming(
     unreachable = 0  # hub 0x5C failure reports for our 0x2F request
     device.last_aldb_nack = None  # set below if the device refuses the request
     device.last_aldb_unreachable = False
+    device.last_aldb_complete = False
 
     def complete() -> bool:
         return _db_from(found).is_sane()
@@ -164,6 +170,7 @@ async def read_device_db_streaming(
     logger.debug("ALDB {}: read done — {} records, sane={} (offsets {})",
                  device.address, db.get_number_of_records(), sane,
                  [f"{o:#06x}" for o in sorted(found, reverse=True)])
+    device.last_aldb_complete = sane
     return db, sane
 
 
@@ -402,16 +409,94 @@ async def read_modem_db_stable(conn: HubConnection, modem: Modem, attempts: int 
 async def apply_device_plan(conn: HubConnection, device: Device,
                             ops: list[LinkRecord], retries: int = 3,
                             timeout: float = 10.0) -> int:
-    """Execute a poke write-plan; returns the number of records written."""
+    """Execute a poke write-plan; returns the number of records written.
+
+    Stops at the first record that isn't confirmed. The order matters: an append writes
+    the new end mark before it replaces the old one with the link, so going on without
+    the first would leave the list with no end.
+
+    An append is also read back, record by record. A device confirms every read and write
+    with the same ACK, which doesn't say what it is for, so a late or repeated one can
+    hide a lost write."""
+    def is_write_ack(m: Msg) -> bool:
+        # A late ack from another device, or for another command, isn't this write's.
+        return (_is_ack_of_direct(m) and m.get_byte("command1") == 0x2F
+                and m.get_addr("fromAddress") == device.address)
+
+    is_append = len(ops) > 1 and not ops[0].is_high_water()
     written = 0
     for rec in ops:
         for _ in range(retries):
-            ack = await conn.request(device.set_record_msg_for(rec),
-                                     _is_ack_of_direct, timeout)
+            ack = await conn.request(device.set_record_msg_for(rec), is_write_ack, timeout)
             if ack is not None:
-                written += 1
                 break
+        if ack is None or (is_append and not await _is_stored(conn, device, rec)):
+            logger.warning("ALDB {}: write at {:#06x} not confirmed, stopping after {}/{} "
+                           "record(s)", device.address, rec.offset, written, len(ops))
+            break
+        written += 1
     return written
+
+
+def _holds(got: LinkRecord, rec: LinkRecord) -> bool:
+    """Is ``rec`` what was read? For an end mark, any end mark will do."""
+    if not rec.is_high_water():
+        return not got.is_high_water() and not got.is_valid()
+    return ((got.addr, got.group, got.data, got.type & 0xC2)
+            == (rec.addr, rec.group, rec.data, rec.type & 0xC2))
+
+
+async def _is_stored(conn: HubConnection, device: Device, rec: LinkRecord) -> bool:
+    """Read the slot back: does it hold ``rec``?"""
+    got = await _read_slot(conn, device, rec.offset, lambda got: _holds(got, rec))
+    return got is not None and _holds(got, rec)
+
+
+async def _read_slot(conn: HubConnection, device: Device, offset: int,
+                     expected: Callable[[LinkRecord], bool],
+                     tries: int = 3) -> LinkRecord | None:
+    """Read one slot, again if it isn't as expected: a late reply can still show what it
+    held before. None if there is no answer."""
+    for _ in range(tries):
+        got = await read_one_record(conn, device, offset)
+        if got is None or expected(got):
+            break
+    return got
+
+
+async def check_unused_slots(conn: HubConnection, device: Device,
+                             ops: list[LinkRecord]) -> bool:
+    """Before writing ``ops``: is every slot that ``device.db`` has as free still free, and
+    is the end of the list still where it was, if they move it?
+
+    Raises ``StaleList`` if not, because a link the app doesn't know would be overwritten.
+    False means the device didn't answer. Changing or removing a known link isn't checked."""
+    db = device.db
+    end = db.find_stop_record_addresses()[1]
+    plan = {rec.offset: rec for rec in ops}
+    slots = [offset for offset in plan
+             if (known := db.record_at(offset)) is not None
+             and not known.is_valid() and offset >= end]
+    if any(not rec.is_high_water() for rec in ops) and end not in slots:  # a new end mark
+        slots.append(end)
+
+    def unused(got: LinkRecord) -> bool:
+        if got.offset in plan and _holds(got, plan[got.offset]):
+            return True  # written before, but not confirmed
+        return got.type & 0x82 == (0x02 if got.offset > end else 0x00)
+
+    for offset in slots:
+        got = await _read_slot(conn, device, offset, unused)
+        if got is None:
+            logger.warning("ALDB {}: no answer when checking {:#06x}, nothing written",
+                           device.address, offset)
+            return False
+        if not unused(got):
+            raise StaleList(f"nothing written: the links on {device.name} aren't the ones "
+                            "last read, read the device again")
+        if offset == end and got.is_high_water():
+            slots.append(end - 8)  # the link is there already, so the end mark is below it
+    return True
 
 
 async def apply_modem_msgs(conn: HubConnection, msgs: list[Msg],
