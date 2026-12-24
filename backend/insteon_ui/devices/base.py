@@ -32,6 +32,9 @@ class Device:
         #: True when the hub reported the device unreachable (0x5C failure
         #: reports, no records) on the last ALDB read.
         self.last_aldb_unreachable: bool = False
+        #: True once the device has sent a link record with a right, non-zero
+        #: checksum. From then on a 0 there means a garbled record.
+        self.sends_checksum: bool = False
 
     def __repr__(self) -> str:
         return f"<{type(self).__name__} {self.name} {self.address}>"

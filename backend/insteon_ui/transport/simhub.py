@@ -12,6 +12,7 @@ import asyncio
 from dataclasses import dataclass, field
 
 from ..protocol.address import InsteonAddress
+from ..protocol.checksum import i1_checksum
 from ..protocol.definitions import make_message
 from ..protocol.message import Direction, Msg
 from ..protocol.msg_reader import MsgReader
@@ -30,6 +31,8 @@ class SimDevice:
     led_brightness: int = 0x40
     #: when False the device never answers the extended get (an unreachable keypad)
     answers_ext_get: bool = True
+    #: when False the device leaves the checksum of its link records 0
+    sends_checksum: bool = True
     # ALDB records as (offset, type, group, addr, [d1,d2,d3]); includes a stop record
     records: list[tuple] = field(default_factory=list)
 
@@ -137,6 +140,8 @@ class SimulatedHub(IOStream):
         m.set_byte("userData11", data[0])
         m.set_byte("userData12", data[1])
         m.set_byte("userData13", data[2])
+        if dev.sends_checksum:
+            m.set_byte("userData14", i1_checksum(0x2F, 0x00, m.get_bytes("userData1", 13)))
         self._emit(m)
 
     def _emit_modem_record(self, rec: _ModemRecord) -> None:
