@@ -40,6 +40,26 @@ def _is_ack_of_direct(m: Msg) -> bool:
     return m.get_command_number() == 0x50 and m.is_ack_of_direct()
 
 
+def _record_from(m: Msg, device: Device) -> tuple[LinkRecord, bool] | None:
+    """The ALDB record in ``m`` and whether it ends the list, or ``None`` if ``m``
+    isn't a record sent by ``device``.
+
+    Late records from the previously read device keep arriving while the next one
+    is read, so the sender has to be checked.
+    """
+    if (m.get_command_number() != 0x51 or m.get_byte("command1") != 0x2F
+            or m.get_addr("fromAddress") != device.address):
+        return None
+    rec, is_last = parse.parse_device_aldb_record(m)
+    # real ALDB records sit at 8-aligned offsets (…7/…F) within [0, 0x0FFF];
+    # anything else is a corrupted/spliced frame — drop it.
+    if not (rec.offset <= 0x0FFF and rec.offset & 0x07 == 0x07):
+        logger.debug("ALDB {}: dropped misaligned/out-of-range offset {:#06x}",
+                     device.address, rec.offset)
+        return None
+    return rec, is_last
+
+
 async def read_device_db_streaming(
     conn: HubConnection, device: Device, *, budget: float = 70.0,
     silence: float = 3.5, seed: dict[int, LinkRecord] | None = None,
@@ -68,6 +88,8 @@ async def read_device_db_streaming(
     (observed: a false stop at 0x010e). We defend against that two ways — dropping
     frames whose offset isn't 8-aligned (real ALDB offsets always end in 7 or F),
     and requiring the whole chain to be sane before declaring completion.
+
+    Only records sent by this device count (see :func:`_record_from`).
     """
     found: dict[int, LinkRecord] = dict(seed or {})
     woke = asyncio.Event()
@@ -98,19 +120,10 @@ async def read_device_db_streaming(
             unreachable += 1
             woke.set()
             return
-        if m.get_command_number() != 0x51:
+        parsed = _record_from(m, device)
+        if parsed is None:
             return
-        try:
-            rec, is_last = parse.parse_device_aldb_record(m)
-        except Exception as e:
-            logger.debug("ALDB {}: unparseable 0x51 frame dropped: {}", device.address, e)
-            return
-        # real ALDB records sit at 8-aligned offsets (…7/…F) within [0, 0x0FFF];
-        # anything else is a corrupted/spliced frame — drop it.
-        if not (0 <= rec.offset <= 0x0FFF and rec.offset & 0x07 == 0x07):
-            logger.debug("ALDB {}: dropped misaligned/out-of-range offset {:#06x}",
-                         device.address, rec.offset)
-            return
+        rec, is_last = parsed
         if rec.offset not in found:
             found[rec.offset] = rec
             logger.debug("ALDB {}: +record {:#06x} type={:02X} grp={} {} data={} "
@@ -191,12 +204,8 @@ async def read_one_record(conn: HubConnection, device: Device, offset: int,
     msg = commands.make_aldb_read_record_msg(device.address, offset)
 
     def match(m: Msg) -> bool:
-        if m.get_command_number() != 0x51:
-            return False
-        try:
-            return parse.parse_device_aldb_record(m)[0].offset == offset
-        except Exception:
-            return False
+        parsed = _record_from(m, device)
+        return parsed is not None and parsed[0].offset == offset
 
     seen: list[LinkRecord] = []
     for _ in range(retries):
