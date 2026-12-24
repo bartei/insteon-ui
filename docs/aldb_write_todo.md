@@ -7,6 +7,9 @@
 - [x] Per-record write progress + ETA
 - [x] Truthful baseline: commit only ACKed pokes; baseline = links_from_db(dev.db)
 - [x] Return {writes, expected}; UI warns on partial writes
+- [x] Stop a write-plan at the first unconfirmed record; accept only the written device's ACK
+- [x] Read an append back: the new end mark before the link is written, then the link
+- [x] Append from the first end mark, so a half-done append is finished by the next write
 
 ## Error visibility (done)
 - [x] Backend catch-all Exception handler -> real message in detail (+ logged)

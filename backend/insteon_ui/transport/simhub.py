@@ -32,6 +32,8 @@ class SimDevice:
     answers_ext_get: bool = True
     # ALDB records as (offset, type, group, addr, [d1,d2,d3]); includes a stop record
     records: list[tuple] = field(default_factory=list)
+    #: ALDB offsets whose writes get lost on the way: not stored and not confirmed
+    lost_writes: set[int] = field(default_factory=set)
 
     def __post_init__(self) -> None:
         if not self.records:
@@ -219,6 +221,8 @@ class SimulatedHub(IOStream):
     def _device_ext(self, dev: SimDevice, msg: Msg, c1: int) -> None:
         if c1 == 0x2F and msg.get_byte("userData2") == 0x02:  # poke write
             offset = (msg.get_byte("userData3") << 8) | msg.get_byte("userData4")
+            if offset in dev.lost_writes:
+                return
             dev.set_record(
                 offset, msg.get_byte("userData6"), msg.get_byte("userData7"),
                 InsteonAddress(msg.get_byte("userData8"), msg.get_byte("userData9"),

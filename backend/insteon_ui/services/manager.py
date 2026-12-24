@@ -1321,17 +1321,16 @@ class InsteonManager:
                 plan = (dev.plan_remove_controller(link.addr, link.group)
                         if link.controller
                         else dev.plan_remove_responder(link.addr, link.group, link.data[2]))
-            # Apply each poke individually and COMMIT only the records the device
-            # actually ACKed. A failed poke must NOT be absorbed into dev.db/baseline
-            # — it has to stay pending so the user sees it didn't apply and can retry.
-            # Short timeout + more retries: a poke ACK arrives in ~1-2s at fast poll
-            # or is lost, so waiting 10s per miss just made writes crawl; 3s x 5 finds
-            # failures fast AND gives a lossy keypad more chances in the same budget.
-            for rec in plan:
-                if await aldb_service.apply_device_plan(conn, dev, [rec],
-                                                        retries=5, timeout=3.0):
-                    dev.db.put_record(rec)
-                    written += 1
+            # COMMIT only the records the device confirmed. A failed poke must NOT be
+            # absorbed into dev.db/baseline — it has to stay pending so the user sees it
+            # didn't apply and can retry. Short timeout + more retries: a poke ACK arrives
+            # in ~1-2s at fast poll or is lost, so waiting 10s per miss just made writes
+            # crawl; 3s x 5 finds failures fast AND gives a lossy keypad more chances in
+            # the same budget.
+            n = await aldb_service.apply_device_plan(conn, dev, plan, retries=5, timeout=3.0)
+            for rec in plan[:n]:
+                dev.db.put_record(rec)
+            written += n
             if on_progress:
                 on_progress(i + 1, total)
         if written:

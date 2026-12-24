@@ -402,16 +402,49 @@ async def read_modem_db_stable(conn: HubConnection, modem: Modem, attempts: int 
 async def apply_device_plan(conn: HubConnection, device: Device,
                             ops: list[LinkRecord], retries: int = 3,
                             timeout: float = 10.0) -> int:
-    """Execute a poke write-plan; returns the number of records written."""
+    """Execute a poke write-plan; returns the number of records written.
+
+    Stops at the first record that isn't confirmed. The order matters: an append writes
+    the new end mark before it replaces the old one with the link, so going on without
+    the first would leave the list with no end.
+
+    An append is also read back, record by record. A device confirms every read and write
+    with the same ACK, which doesn't say what it is for, so a late or repeated one can
+    hide a lost write."""
+    def is_write_ack(m: Msg) -> bool:
+        # A late ack from another device, or for another command, isn't this write's.
+        return (_is_ack_of_direct(m) and m.get_byte("command1") == 0x2F
+                and m.get_addr("fromAddress") == device.address)
+
+    is_append = len(ops) > 1 and not ops[0].is_high_water()
     written = 0
     for rec in ops:
         for _ in range(retries):
-            ack = await conn.request(device.set_record_msg_for(rec),
-                                     _is_ack_of_direct, timeout)
+            ack = await conn.request(device.set_record_msg_for(rec), is_write_ack, timeout)
             if ack is not None:
-                written += 1
                 break
+        if ack is None or (is_append and not await _is_stored(conn, device, rec)):
+            logger.warning("ALDB {}: write at {:#06x} not confirmed, stopping after {}/{} "
+                           "record(s)", device.address, rec.offset, written, len(ops))
+            break
+        written += 1
     return written
+
+
+async def _is_stored(conn: HubConnection, device: Device, rec: LinkRecord,
+                     tries: int = 3) -> bool:
+    """Read the slot back: does it hold ``rec``? For an end mark, any end mark will do."""
+    for _ in range(tries):  # a late reply can still show what the slot held before
+        got = await read_one_record(conn, device, rec.offset)
+        if got is None:
+            return False
+        if not rec.is_high_water():
+            if not got.is_high_water() and not got.is_valid():
+                return True
+        elif ((got.addr, got.group, got.data, got.type & 0xC2)
+              == (rec.addr, rec.group, rec.data, rec.type & 0xC2)):
+            return True
+    return False
 
 
 async def apply_modem_msgs(conn: HubConnection, msgs: list[Msg],

@@ -100,6 +100,15 @@ def test_find_stop_addresses_empty():
     assert (above, stop, below) == (0, 0x1FFF, 0x1FF7)
 
 
+def test_find_stop_addresses_takes_the_first_end_mark():
+    """An append that was cut short leaves two; the device stops at the first."""
+    db = DB()
+    db.add_record(rec(0x0FFF, "11.22.33", 0xE2, 1, [0, 0, 0]))
+    db.add_record(rec(0x0FF7, "00.00.00", 0x00, 0, [0, 0, 0]))
+    db.add_record(rec(0x0FEF, "00.00.00", 0x00, 0, [0, 0, 0]))
+    assert db.find_stop_record_addresses() == (0x0FFF, 0x0FF7, 0x0FEF)
+
+
 def test_remove_address(sane_db):
     sane_db.remove_address("11.22.33")
     assert not sane_db.has_offset(0x0FFF)
