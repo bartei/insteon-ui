@@ -10,6 +10,8 @@ from __future__ import annotations
 
 import asyncio
 import re
+from collections.abc import Awaitable, Callable
+from typing import Any
 
 import httpx
 from loguru import logger
@@ -18,20 +20,35 @@ from .iostream import IOStream
 
 _BS_RE = re.compile(r"<BS>(.*?)</BS>", re.DOTALL)
 _ALL_ZEROS = re.compile(r"^0+$")
+_TRIES = 4
+
+# The connection was never made, so the hub can't have seen the request.
+_NOT_CONNECTED = (httpx.ConnectTimeout, httpx.ConnectError)
+# Connected, but no answer came: the hub may or may not have acted on the request.
+_NO_ANSWER = (httpx.ReadTimeout, httpx.WriteTimeout, httpx.ReadError, httpx.WriteError,
+              httpx.RemoteProtocolError)
+# Modem commands whose repeat does something else than the first one: GetNext moves
+# the hub's cursor, and a ManageALLLinkRecord delete removes the first match it finds.
+_NOT_REPEATABLE = frozenset({0x6A, 0x6F})
 
 
 class Hub2014Stream(IOStream):
     def __init__(self, host: str, port: int = 25105, poll_ms: int = 1000,
                  user: str | None = None, password: str | None = None,
-                 client: httpx.AsyncClient | None = None) -> None:
+                 client: httpx.AsyncClient | None = None,
+                 retry_delay: float = 1.0) -> None:
         self._host = host
         self._port = port
         self.poll_ms = poll_ms  # mutable: boosted (lowered) during ALDB reads
         self._user = user
         self._password = password
         self._client = client
+        self._retry_delay = retry_delay
         self._owns_client = client is None
         self._buffer_idx = -1
+        self._seen = ""  # ring contents up to _buffer_idx at the last poll
+        # a send failed, so we don't know whether the hub restarted its ring
+        self._restart_unknown = False
         self._inbuf = bytearray()
         self._open = False
         self._poll_task: asyncio.Task | None = None
@@ -85,9 +102,22 @@ class Hub2014Stream(IOStream):
     async def write(self, data: bytes) -> None:
         # Drain anything already buffered so it isn't lost, then send.
         async with self._io_lock:
-            await self._poll_once_locked()
+            # Collecting only reads, so any failure may be retried.
+            await self._retry(self._poll_once_locked, _NOT_CONNECTED + _NO_ANSWER)
             logger.debug("HUB send /3?{}=I=3 ({} bytes)", data.hex(), len(data))
-            await self._client.get(f"/3?{data.hex()}=I=3")
+            self._restart_unknown = True
+            try:
+                await self._retry(
+                    lambda: self._client.get(f"/3?{data.hex()}=I=3"), _NOT_CONNECTED)
+            except _NO_ANSWER as e:
+                if data[1] in _NOT_REPEATABLE:
+                    raise
+                # The hub may have the command, so don't send it again here. The
+                # caller waits for the reply as usual: it arrives if the hub did,
+                # and otherwise this is one more command that got no reply.
+                logger.warning("HUB did not answer a send: {!r}", e)
+                return
+            self._restart_unknown = False
             # The 2014 hub CLEARS its ring and restarts writing at position 0 on
             # every /3 send (observed live: replies land at 0..n regardless of
             # the previous write index). Without this reset, a reply whose
@@ -97,8 +127,21 @@ class Hub2014Stream(IOStream):
             self._buffer_idx = 0
 
     # --- internals -------------------------------------------------------
+    async def _retry(self, request: Callable[[], Awaitable[Any]],
+                     errors: tuple[type[Exception], ...]) -> None:
+        """Run ``request``, up to ``_TRIES`` times while it fails with ``errors``."""
+        for attempt in range(1, _TRIES + 1):
+            try:
+                await request()
+                return
+            except errors as e:
+                if attempt == _TRIES:
+                    raise
+                logger.warning("HUB request failed (try {}/{}): {!r}", attempt, _TRIES, e)
+                await asyncio.sleep(self._retry_delay)
+
     async def _clear_buffer(self) -> None:
-        await self._client.get("/1?XB=M=1")
+        await self._retry(lambda: self._client.get("/1?XB=M=1"), _NOT_CONNECTED)
         self._buffer_idx = 0
 
     async def _buffer_status(self) -> str:
@@ -116,6 +159,9 @@ class Hub2014Stream(IOStream):
             return
         n_idx = int(payload[-2:], 16)
         data = payload[:-2]
+        if (self._restart_unknown and n_idx >= self._buffer_idx
+                and data[:self._buffer_idx] != self._seen):
+            self._buffer_idx = 0  # what we had read is gone: the ring was restarted
         hexstr = self._diff(data, n_idx)
         if hexstr:
             logger.debug("HUB recv +{} bytes (ring idx {}->{}): {}",
@@ -123,6 +169,7 @@ class Hub2014Stream(IOStream):
             self._inbuf.extend(bytes.fromhex(hexstr))
             self._data_ready.set()
         self._buffer_idx = n_idx
+        self._seen = data[:n_idx]
 
     def _diff(self, data: str, n_idx: int) -> str:
         if self._buffer_idx == -1:
