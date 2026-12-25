@@ -122,6 +122,8 @@ class Hub2014Stream(IOStream):
                          len(hexstr) // 2, self._buffer_idx, n_idx, hexstr)
             self._inbuf.extend(bytes.fromhex(hexstr))
             self._data_ready.set()
+        else:
+            self._polled_nothing()
         self._buffer_idx = n_idx
 
     def _diff(self, data: str, n_idx: int) -> str:

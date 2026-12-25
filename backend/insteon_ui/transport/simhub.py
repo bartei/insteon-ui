@@ -12,6 +12,7 @@ import asyncio
 from dataclasses import dataclass, field
 
 from ..protocol.address import InsteonAddress
+from ..protocol.checksum import i1_checksum
 from ..protocol.definitions import make_message
 from ..protocol.message import Direction, Msg
 from ..protocol.msg_reader import MsgReader
@@ -30,6 +31,12 @@ class SimDevice:
     led_brightness: int = 0x40
     #: when False the device never answers the extended get (an unreachable keypad)
     answers_ext_get: bool = True
+    #: when False the device leaves the checksum of its link records 0
+    sends_checksum: bool = True
+    #: offsets missing from every full dump; asked for alone, they do arrive
+    lost_in_dump: set[int] = field(default_factory=set)
+    #: seconds between the records of a full dump; a new request starts it over
+    record_delay: float = 0
     # ALDB records as (offset, type, group, addr, [d1,d2,d3]); includes a stop record
     records: list[tuple] = field(default_factory=list)
 
@@ -68,6 +75,7 @@ class SimulatedHub(IOStream):
         self._open = False
         self._data_ready = asyncio.Event()
         self._closed_evt = asyncio.Event()
+        self._dumps: dict[str, asyncio.Task] = {}  # slow dumps under way, by address
 
     # --- test helpers ----------------------------------------------------
     def add_device(self, dev: SimDevice) -> SimDevice:
@@ -84,6 +92,8 @@ class SimulatedHub(IOStream):
 
     async def close(self) -> None:
         self._open = False
+        for dump in self._dumps.values():
+            dump.cancel()
         self._closed_evt.set()
         self._data_ready.set()
 
@@ -137,6 +147,8 @@ class SimulatedHub(IOStream):
         m.set_byte("userData11", data[0])
         m.set_byte("userData12", data[1])
         m.set_byte("userData13", data[2])
+        if dev.sends_checksum:
+            m.set_byte("userData14", i1_checksum(0x2F, 0x00, m.get_bytes("userData1", 13)))
         self._emit(m)
 
     def _emit_modem_record(self, rec: _ModemRecord) -> None:
@@ -232,8 +244,15 @@ class SimulatedHub(IOStream):
             if rec is not None:
                 self._emit_aldb_record(dev, rec)
         elif c1 == 0x2F:  # full ALDB dump
-            for rec in dev.dump_order():
-                self._emit_aldb_record(dev, rec)
+            recs = [r for r in dev.dump_order() if r[0] not in dev.lost_in_dump]
+            if dev.record_delay:
+                if (running := self._dumps.get(str(dev.address))) is not None:
+                    running.cancel()
+                self._dumps[str(dev.address)] = asyncio.create_task(
+                    self._dump_slowly(dev, recs))
+            else:
+                for rec in recs:
+                    self._emit_aldb_record(dev, rec)
         elif c1 == 0x2E and msg.get_byte("userData2") == 0x07:  # set LED brightness
             dev.led_brightness = msg.get_byte("userData3")
             self._emit_std_recv(dev.address, self.modem_addr, 0x20, c1, 0x00)
@@ -256,6 +275,11 @@ class SimulatedHub(IOStream):
         else:  # generic ext command ack
             self._emit_std_recv(dev.address, self.modem_addr, 0x20, c1,
                                 msg.get_byte("command2"))
+
+    async def _dump_slowly(self, dev: SimDevice, recs: list[tuple]) -> None:
+        for rec in recs:
+            await asyncio.sleep(dev.record_delay)
+            self._emit_aldb_record(dev, rec)
 
     def _h_manage_record(self, msg: Msg) -> None:
         control = msg.get_byte("controlCode")

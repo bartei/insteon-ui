@@ -12,6 +12,7 @@ from insteon_ui.devices.base import Device
 from insteon_ui.protocol.address import InsteonAddress
 from insteon_ui.protocol.definitions import make_message
 from insteon_ui.services import aldb_service
+from insteon_ui.transport.simhub import SimulatedHub
 
 
 class NakConn:
@@ -20,6 +21,7 @@ class NakConn:
     def __init__(self, device_addr: str):
         self._addr = device_addr
         self._listeners = []
+        self.stream = SimulatedHub()
 
     def add_listener(self, cb):
         self._listeners.append(cb)

@@ -9,8 +9,10 @@ ACK waiting and retries.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import time
 from collections.abc import Callable
+from dataclasses import replace
 
 from loguru import logger
 
@@ -18,6 +20,7 @@ from ..devices import commands, parse
 from ..devices.base import Device
 from ..devices.linkdb import DB, LinkRecord
 from ..devices.modem import Modem
+from ..protocol.checksum import i1_checksum
 from ..protocol.definitions import FAILURE_REPORT_CMD
 from ..protocol.message import Msg
 from ..transport.connection import HubConnection
@@ -40,10 +43,68 @@ def _is_ack_of_direct(m: Msg) -> bool:
     return m.get_command_number() == 0x50 and m.is_ack_of_direct()
 
 
+def _checksum_ok(m: Msg) -> bool:
+    return m.get_byte("userData14") == i1_checksum(
+        0x2F, m.get_byte("command2"), m.get_bytes("userData1", 13))
+
+
+def _record_from(m: Msg, device: Device) -> tuple[LinkRecord, bool] | None:
+    """The ALDB record in ``m`` and whether it ends the list, or ``None`` if ``m``
+    isn't a sound record sent by ``device``.
+
+    Late records from the previously read device keep arriving while the next one
+    is read, so the sender has to be checked.
+
+    A device may leave the checksum 0, so a 0 that is wrong is accepted until the
+    device has sent a real one.
+    """
+    if (m.get_command_number() != 0x51 or m.get_byte("command1") != 0x2F
+            or m.get_addr("fromAddress") != device.address):
+        return None
+    check = m.get_byte("userData14")
+    if _checksum_ok(m):
+        # a right 0 proves nothing: it is also what a device without checksums sends
+        device.sends_checksum = device.sends_checksum or check != 0
+    elif check != 0 or device.sends_checksum:
+        logger.debug("ALDB {}: dropped a record with a wrong checksum", device.address)
+        return None
+    rec, is_last = parse.parse_device_aldb_record(m)
+    # real ALDB records sit at 8-aligned offsets (…7/…F) within [0, 0x0FFF];
+    # anything else is a corrupted/spliced frame — drop it.
+    if not (rec.offset <= 0x0FFF and rec.offset & 0x07 == 0x07):
+        logger.debug("ALDB {}: dropped misaligned/out-of-range offset {:#06x}",
+                     device.address, rec.offset)
+        return None
+    return rec, is_last
+
+
+#: Missing records to ask for one at a time before requesting the whole list again.
+#: Each takes 0.4 to 2 s, so this is less than half of a read's default budget. With a
+#: saved list it is twice as many as were saved, if that is more and they are fast enough
+#: (``LIST_PACE``): a new list would repeat those first.
+MAX_SINGLE_READS = 20
+
+#: Seconds per slot that single reads may take before the list is the better choice. A real
+#: keypad sends 0.35 s per record, but long lists tend to break off, so twice that.
+LIST_PACE = 0.7
+
+#: How many times ``silence`` a dump may pause (14 s by default) while something missing is
+#: still ahead of it. More than two polls that time out after 5 s.
+DUMP_PAUSE = 4
+
+#: Bits 3 and 4 of a record's flags, the "smart hop count". A device changes it by itself in
+#: controller records, so 0xE2, 0xEA, 0xF2 and 0xFA are the same link.
+HOP_COUNT = 0x18
+
+
+def _same_link(a: LinkRecord, b: LinkRecord) -> bool:
+    return replace(a, type=a.type & ~HOP_COUNT) == replace(b, type=b.type & ~HOP_COUNT)
+
+
 async def read_device_db_streaming(
     conn: HubConnection, device: Device, *, budget: float = 70.0,
-    silence: float = 3.5, seed: dict[int, LinkRecord] | None = None,
-    on_record: RecordCB | None = None,
+    silence: float = 3.5, limit: float = 600.0,
+    seed: dict[int, LinkRecord] | None = None, on_record: RecordCB | None = None,
 ) -> tuple[DB, bool]:
     """Patiently stream a device's ALDB via the bulk ``0x2f`` dump.
 
@@ -55,32 +116,126 @@ async def read_device_db_streaming(
 
     * accumulate records by offset (deduping the retransmits) into ``found``,
       seeded with any records a prior read already got;
-    * **re-kick** the dump whenever the device goes quiet for ``silence`` seconds
-      (a dropped request otherwise yields zero records for the whole budget);
-    * stop the instant the terminating **stop record** (high-water bit clear)
-      arrives — so small devices finish in ~1s and the simulated hub, which dumps
-      everything at once, completes immediately.
+    * when the device goes quiet for ``silence`` seconds, ask for the missing records
+      one at a time (a long dump tends to lose records in the same places again), and
+      if that isn't enough **re-kick** the dump. A read with a ``seed`` starts with
+      the missing records too;
+    * leave a dump alone for ``DUMP_PAUSE`` times as long if something missing is still
+      ahead of it. A new request starts it over from the top, which costs minutes on a
+      long list, and every send makes the hub drop what it has buffered;
+    * don't take a hub that can't be polled for a silent device: only time up to
+      ``IOStream.silent_until`` counts;
+    * wait twice as long after each silence, until a new record arrives: a keypad that
+      got many dump requests in a row only sent bare ACKs for a while;
+    * give up once the device is quiet and ``budget`` seconds have passed without a new
+      record, or after ``limit`` seconds in all. The time in which a dump repeats known
+      records doesn't count. A dump that is under way is not cut short: a full list has
+      512 records, which take more than 8 minutes at ~1/sec;
+    * stop as soon as the list is whole down to its **stop record** (high-water bit
+      clear), so small devices finish in ~1s.
 
     Returns ``(db, complete)`` where ``complete`` means the accumulated records form
-    a **gap-free chain from the top (0x0FFF) down to a real stop record** — i.e.
-    ``DB.is_sane()``. We deliberately do NOT trust a lone "stop bit": over-the-air
-    corruption can splice a garbage frame that parses as a stop at a bogus offset
-    (observed: a false stop at 0x010e). We defend against that two ways — dropping
-    frames whose offset isn't 8-aligned (real ALDB offsets always end in 7 or F),
-    and requiring the whole chain to be sane before declaring completion.
+    a **gap-free chain from the top (0x0FFF) down to the first stop record**. Slots
+    below that are not part of the list and are left out.
+
+    A wrong stop record (garbled, or saved before links were added) would cut off real
+    links, so the device is asked for that slot once more. If it doesn't answer, the
+    stop counts unless there are records below it.
+
+    A saved list can be from before the device was linked anew. Its old links would even
+    end properly, because devices send zeros for the slots below their list. So the first
+    and the last of them are asked for again. If a saved link turns out to be wrong, none
+    counts before the device has sent it again.
+
+    Only sound records sent by this device count (see :func:`_record_from`). Records
+    without a checksum are held as ``unproven``: they are dropped if the device turns
+    out to send checksums, and accepted if it goes quiet without having sent one.
     """
     found: dict[int, LinkRecord] = dict(seed or {})
+    saved = set(found)  # those the device hasn't sent in this read
+    disputed: dict[int, LinkRecord] = {}  # what it sent instead, but without a checksum
+    checked = False  # the first and the last of them are still right
+    outdated = False  # one of them was wrong: the others count as missing
+    unproven: set[int] = set()
+    quiet = False  # nothing has arrived for ``wait`` seconds
+    wait = silence
     woke = asyncio.Event()
     nack: dict[str, int] = {}
+    asked: int | None = None  # the stop record's slot, once asked for again
+    confirmed: int | None = None  # the same, once the device has sent it again
+    requested = False  # a dump, in this read
+    dumping = False  # a requested dump may still be sending
+    position = 0x1007  # the last slot it sent; above the top if it hasn't started
+    asked_alone: set[int] = set()  # a record from these slots doesn't have to be the dump
+    alone, alone_time = 0, 0.0  # how many single reads so far, and the seconds they took
+    started = last_new = since = time.monotonic()  # since: last record or request
     unreachable = 0  # hub 0x5C failure reports for our 0x2F request
     device.last_aldb_nack = None  # set below if the device refuses the request
     device.last_aldb_unreachable = False
 
+    def missing(offset: int) -> bool:
+        return (offset not in found or offset in disputed
+                or (outdated and offset in saved))
+
+    def first_gap() -> int | None:
+        """The highest slot still missing, or ``None`` once every slot from the top down
+        to the first stop record is there."""
+        offset = 0x0FFF
+        while not missing(offset):
+            if not found[offset].is_high_water():
+                return None
+            offset -= 8
+        return offset
+
+    def stop() -> int | None:
+        return max((o for o, r in found.items() if not r.is_high_water() and not missing(o)),
+                   default=None)
+
     def complete() -> bool:
-        return _db_from(found).is_sane()
+        if first_gap() is not None or (unproven and not quiet):
+            return False
+        end = stop()
+        if any(o > end for o in saved) and not (checked or (requested and quiet)):
+            return False
+        if end in saved and end != confirmed and not quiet:
+            return False
+        # Saved records don't speak against a stop that the device has sent now.
+        sent_now = end not in saved and end not in unproven
+        return end == confirmed or (end == asked and not any(
+            o < end and not (sent_now and o in saved) for o in found))
+
+    def something_ahead() -> bool:
+        """Will the dump, if it goes on, get to a slot that is still missing?"""
+        end = stop()
+        if end is None or (end in saved and end != confirmed and end < position):
+            return True  # the end mark; a saved one may be a link by now
+        return any(missing(o) for o in range(end, position, 8))
+
+    def patience() -> float:
+        """How long the device may be silent from ``since`` on."""
+        normal = min(wait, max(silence, last_new + budget - since))
+        # With nothing found yet there is nothing to lose: the request often gets lost.
+        if found and dumping and something_ahead():
+            return max(normal, DUMP_PAUSE * silence)
+        return normal
+
+    async def request_dump() -> None:
+        nonlocal requested, dumping, position, since
+        requested = dumping = True
+        position = 0x1007
+        await conn.send(device.aldb_query_msg())
+        since = time.monotonic()
+
+    def drop_saved(offset: int) -> None:
+        """The device has something else in this slot."""
+        nonlocal outdated
+        saved.discard(offset)
+        disputed.pop(offset, None)
+        # a link in place of the end mark only means that the list has grown
+        outdated |= found.pop(offset).is_high_water()
 
     def listener(m: Msg) -> None:
-        nonlocal unreachable
+        nonlocal unreachable, last_new, quiet, wait, dumping, position, since
         # i2CS devices NAK the 0x2F request outright when the requester isn't
         # linked (cmd2=0xFF) — retrying is pointless, so abort with the reason.
         if (m.get_command_number() == 0x50 and m.is_nack_of_direct()
@@ -98,51 +253,155 @@ async def read_device_db_streaming(
             unreachable += 1
             woke.set()
             return
-        if m.get_command_number() != 0x51:
+        parsed = _record_from(m, device)
+        if parsed is None:
             return
-        try:
-            rec, is_last = parse.parse_device_aldb_record(m)
-        except Exception as e:
-            logger.debug("ALDB {}: unparseable 0x51 frame dropped: {}", device.address, e)
-            return
-        # real ALDB records sit at 8-aligned offsets (…7/…F) within [0, 0x0FFF];
-        # anything else is a corrupted/spliced frame — drop it.
-        if not (0 <= rec.offset <= 0x0FFF and rec.offset & 0x07 == 0x07):
-            logger.debug("ALDB {}: dropped misaligned/out-of-range offset {:#06x}",
-                         device.address, rec.offset)
-            return
+        rec, is_last = parsed
+        now = time.monotonic()
+        if dumping and not quiet:
+            last_new += now - since  # the budget waits while the dump goes on
+        quiet = False
+        since = now  # known records count too: the device is still sending
+        woke.set()
+        if rec.offset not in asked_alone:
+            dumping, position = True, rec.offset
+        if device.sends_checksum:
+            for offset in unproven:
+                del found[offset]
+            unproven.clear()
+            disputed.clear()
+        if rec.offset in saved:
+            if _same_link(found[rec.offset], rec):
+                found[rec.offset] = rec
+                saved.discard(rec.offset)
+                disputed.pop(rec.offset, None)
+                if outdated:  # it was in doubt until now
+                    last_new, wait = now, silence
+            elif _checksum_ok(m):
+                drop_saved(rec.offset)
+            else:  # a garbled one must not replace it
+                disputed[rec.offset] = rec
         if rec.offset not in found:
             found[rec.offset] = rec
+            last_new, wait = now, silence
+            if not _checksum_ok(m):
+                unproven.add(rec.offset)
             logger.debug("ALDB {}: +record {:#06x} type={:02X} grp={} {} data={} "
                          "{} ({} total)", device.address, rec.offset, rec.type,
                          rec.group, rec.addr, rec.data,
                          "STOP" if is_last else "cont", len(found))
             if on_record is not None:
                 on_record(len(found), rec.offset, is_last)
-            woke.set()
         else:
             logger.debug("ALDB {}: dup {:#06x} (retransmit)", device.address, rec.offset)
 
+    async def read_slot(offset: int) -> LinkRecord | None:
+        """Ask for one record. The listener stores it if the slot is still missing."""
+        nonlocal since, alone, alone_time
+        begun = time.monotonic()
+        asked_alone.add(offset)
+        rec, was_dumping, before = None, dumping, disputed.get(offset)
+        for _ in range(3):
+            rec = await read_one_record(conn, device, offset, retries=1,
+                                        timeout=min(silence, 2.0))
+            since = time.monotonic()
+            if rec is not None or dumping > was_dumping:
+                break
+        alone, alone_time = alone + 1, alone_time + since - begun
+        if rec is not None and rec == before == disputed.get(offset):
+            drop_saved(offset)  # the same again, so it isn't garbled
+            found[offset] = rec
+            unproven.add(offset)
+        return rec
+
+    def too_slow() -> bool:
+        """Would the slots still missing take longer one by one than the list?"""
+        slots = range(min(found), 0x1000, 8)
+        left = sum(missing(o) for o in slots)
+        return alone_time * (1 + left / alone) > LIST_PACE * len(slots)
+
+    async def ask_for_missing() -> None:
+        """Until one doesn't come in time, or a dump that seemed to have ended goes on."""
+        for n in range(max(MAX_SINGLE_READS, 2 * len(seed or {}))):
+            gap = first_gap()
+            if gap is None or nack or time.monotonic() >= started + limit:
+                break
+            if n >= MAX_SINGLE_READS and too_slow():
+                break
+            if await read_slot(gap) is None or dumping:
+                break
+
+    async def check_saved() -> None:
+        nonlocal checked
+        for pick in (max, min):
+            left = [o for o in saved if o > stop()]
+            if left:
+                await read_slot(pick(left))
+                if nack or first_gap() is not None:
+                    return
+                if pick(left) in saved:  # no answer: the whole list will show it
+                    if not requested:
+                        await request_dump()
+                    return
+        checked = True
+
+    async def ask_for_stop() -> None:
+        nonlocal asked, confirmed
+        asked = offset = stop()
+        rec = await read_slot(offset)
+        if rec is not None and rec.is_high_water():
+            # A link: one of the two is wrong, and a third answer decides. Without one
+            # the slot stays missing.
+            found.pop(offset, None)
+            for slots in (unproven, saved):
+                slots.discard(offset)
+            disputed.pop(offset, None)
+            rec = await read_slot(offset)
+        if rec is not None and not rec.is_high_water():
+            confirmed = offset
+        if first_gap() is None and not nack:
+            await check_saved()
+
     conn.add_listener(listener)
     try:
-        deadline = time.monotonic() + budget
-        if not complete():
+        if found:
+            await ask_for_missing()
+        if first_gap() is not None and not nack:
             logger.debug("ALDB {}: sending bulk dump request (budget={}s)",
                          device.address, budget)
-            await conn.send(device.aldb_query_msg())
-            while not complete() and not nack and time.monotonic() < deadline:
-                if unreachable >= 3 and not found:
-                    break  # hub gave up 3x, nothing received — device is dead/absent
-                woke.clear()
-                try:
-                    # wake early on any new record; time out -> device went silent
-                    await asyncio.wait_for(woke.wait(), timeout=silence)
-                except TimeoutError:
-                    if not complete():
-                        logger.debug("ALDB {}: silent {}s, re-kicking dump "
-                                     "({} records so far)", device.address, silence,
-                                     len(found))
-                        await conn.send(device.aldb_query_msg())  # re-kick dropped dump
+            await request_dump()
+        while not complete() and not nack and (now := time.monotonic()) < started + limit:
+            if unreachable >= 3 and not found:
+                break  # hub gave up 3x, nothing received — device is dead/absent
+            if first_gap() is None and stop() not in (asked, confirmed):
+                await ask_for_stop()
+                continue
+            silent_until, until = conn.stream.silent_until, since + patience()
+            if silent_until < until:
+                if now >= max(silent_until, since) + budget:
+                    break  # the hub itself doesn't answer
+                woke.clear()  # wake early on any record
+                with contextlib.suppress(TimeoutError):
+                    await asyncio.wait_for(woke.wait(), timeout=min(
+                        max(until - now, silence / 10), started + limit - now))
+                continue
+            quiet, dumping = True, False
+            if complete():
+                break
+            if not unreachable:  # else the requests don't even get there
+                wait *= 2
+            if first_gap() is not None and found:
+                await ask_for_missing()
+                if dumping or first_gap() is None:
+                    continue
+            if time.monotonic() >= last_new + budget:
+                break
+            if first_gap() is None:
+                asked = None  # records below an unconfirmed stop: ask again
+            elif not nack:
+                logger.debug("ALDB {}: silent, re-kicking dump ({} records so far)",
+                             device.address, len(found))
+                await request_dump()
     finally:
         conn.remove_listener(listener)
 
@@ -152,15 +411,18 @@ async def read_device_db_streaming(
         logger.warning("ALDB {}: device NAKed the request (cmd2={:#04x}: {})",
                        device.address, code,
                        NACK_REASONS.get(code, "unknown NAK code"))
-    elif unreachable >= 3 and not found:
+    elif unreachable and not found:
         device.last_aldb_unreachable = True
         logger.warning("ALDB {}: hub reports device unreachable ({}x 0x5C failure "
                        "reports, no records) — unplugged, failed, or a stale entry",
                        device.address, unreachable)
 
+    sane = complete()
+    if sane:
+        end = stop()
+        found = {o: r for o, r in found.items() if o >= end}
     db = _db_from(found)
     device.db = db
-    sane = db.is_sane()
     logger.debug("ALDB {}: read done — {} records, sane={} (offsets {})",
                  device.address, db.get_number_of_records(), sane,
                  [f"{o:#06x}" for o in sorted(found, reverse=True)])
@@ -171,10 +433,10 @@ async def read_device_db(conn: HubConnection, device: Device, timeout: float = 7
                          retries: int = 1) -> DB:
     """Download a remote device's ALDB (patient streaming read).
 
-    Thin wrapper over :func:`read_device_db_streaming`; ``timeout`` is the overall
-    budget. ``retries`` is accepted for backwards compatibility but ignored — the
-    streaming reader re-kicks internally on silence rather than restarting from
-    scratch and discarding partial progress.
+    Thin wrapper over :func:`read_device_db_streaming`; ``timeout`` is how long to go
+    on without a new record. ``retries`` is accepted for backwards compatibility but
+    ignored — the streaming reader re-kicks internally on silence rather than
+    restarting from scratch and discarding partial progress.
     """
     db, _ = await read_device_db_streaming(conn, device, budget=timeout)
     return db
@@ -191,12 +453,8 @@ async def read_one_record(conn: HubConnection, device: Device, offset: int,
     msg = commands.make_aldb_read_record_msg(device.address, offset)
 
     def match(m: Msg) -> bool:
-        if m.get_command_number() != 0x51:
-            return False
-        try:
-            return parse.parse_device_aldb_record(m)[0].offset == offset
-        except Exception:
-            return False
+        parsed = _record_from(m, device)
+        return parsed is not None and parsed[0].offset == offset
 
     seen: list[LinkRecord] = []
     for _ in range(retries):
