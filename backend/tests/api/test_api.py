@@ -65,6 +65,16 @@ def test_link_discover_unlink(client):
     assert r2.json()["ok"]
 
 
+def test_writing_with_an_outdated_list_is_a_conflict(client):
+    client.post("/api/aldb/read/device/lamp")
+    client.sim.devices["22.33.44"].set_record(0x0FFF, 0xE2, 7, "11.11.11", [3, 28, 7])
+    slot = {"offset": "0x0fff", "addr": "11.11.11", "group": 9, "type": 0xE2, "data": [3, 28, 9]}
+    for message in ("nothing written to lamp", "outdated"):  # the second time it is known
+        r = client.post("/api/devices/lamp/aldb/slots", json={"slots": [slot]})
+        assert r.status_code == 409 and message in r.json()["detail"]
+        assert "make the change again" in r.json()["detail"]
+
+
 def test_safe_mode_blocks_link(client):
     client.app.state.manager.read_only = True
     r = client.post("/api/links", json={"controller": "lamp", "responder": "modem", "group": 5})

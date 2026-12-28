@@ -116,3 +116,18 @@ def diff(working: list[LogicalLink], baseline: list[LogicalLink]) -> list[dict]:
         if k not in wmap:
             ops.append({"action": "remove", "link": bl})
     return ops
+
+
+def rebase(working: list[LogicalLink], old: list[LogicalLink],
+           new: list[LogicalLink]) -> list[LogicalLink]:
+    """The device holds ``new``, not ``old``: carry the user's changes over to it.
+
+    Without this, a link the user has never seen would count as one to remove, and one
+    that is gone from the device as one to add. A change to a link that is gone is dropped."""
+    if new == old:
+        return working
+    edits = {op["link"].key(): op for op in diff(working, old)}
+    held = {link.key() for link in new}
+    return ([link for link in new if link.key() not in edits]
+            + [op["link"] for key, op in edits.items()
+               if op["action"] == "add" or (op["action"] == "modify" and key in held)])

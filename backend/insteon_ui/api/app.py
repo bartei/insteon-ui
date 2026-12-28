@@ -15,6 +15,7 @@ from fastapi.staticfiles import StaticFiles
 from loguru import logger
 
 from ..config import AppConfig
+from ..services.aldb_service import StaleList
 from ..services.hub_access import HubBusy
 from ..services.manager import InsteonManager
 from .routes import router
@@ -64,6 +65,11 @@ def create_app(manager: InsteonManager, *, connect_on_startup: bool = True,
         return JSONResponse(status_code=404, content={"detail": str(exc)})
 
     app.add_exception_handler(FileNotFoundError, _not_found)
+
+    async def _stale(request: Request, exc: StaleList) -> JSONResponse:
+        return JSONResponse(status_code=409, content={"detail": str(exc)})
+
+    app.add_exception_handler(StaleList, _stale)
 
     async def _unhandled(request: Request, exc: Exception) -> JSONResponse:
         # Surface the real error to the UI (LAN single-user debug tool) instead of a

@@ -159,9 +159,12 @@ class DB:
     def find_stop_record_addresses(self) -> tuple[int, int, int]:
         above_stop = 0
         stop = 0x1FFF
-        offsets = sorted(self.records, reverse=True)
-        if len(offsets) > 0:
-            stop = offsets[-1]
+        records = self.get_records_as_array()
+        if len(records) > 0:
+            # The first end mark ends the list for the device. An append that was cut
+            # short leaves a second one below it.
+            stop = next((r.offset for r in records if not r.is_high_water()),
+                        records[-1].offset)
         if stop < 0x1FFF:
             above_stop = stop + 8
         below_stop = stop - 8
