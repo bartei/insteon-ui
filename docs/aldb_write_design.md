@@ -46,6 +46,23 @@ changes silently disappeared.
 - **A device can hold copies of a link.** If an incomplete read gets only some of them, the others
   stay in the baseline (`worktree.missed`). Otherwise removing one copy would count as removing all.
 
+## Order and confirmation
+An append is two writes: the new end mark one slot down, then the link over the old end mark.
+- **Stop at the first write that isn't confirmed.** If the new end mark got lost and the link
+  is written anyway, the list has no end mark left.
+- **`writes` counts changes, not records.** The two records of one append would otherwise make up
+  for another change that failed.
+- **Only the written device can confirm a write**: a `0x50` ACK for command `0x2F` from its
+  address. Late ACKs from other devices or for other commands don't count.
+- **Every record is read back.** `0x2F` is also the read command, and its ACK is the same frame. It
+  doesn't say which request or record it is for. So a late ACK of the read before the write, or
+  a repeated ACK, can hide a lost write. A removal would then count as done while the device still
+  reacts to the link. So a record only counts once its slot really holds it, and in an append the
+  link is only written once the slot below holds an end mark. No answer means no: the change stays
+  pending, and writing it again does no harm. This costs one more round trip per record.
+- **The first end mark ends the list.** If only the link got lost, the list has two end marks.
+  The next append starts from the first one; below it the device would never see the link.
+
 ## Error visibility (user request)
 - Backend: catch-all `Exception` handler returns `{"detail": "<Type>: <msg>"}` (500) and
   logs a traceback, instead of an opaque "Internal Server Error".
