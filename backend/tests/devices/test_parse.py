@@ -1,3 +1,5 @@
+import pytest
+
 from insteon_ui.devices import parse
 from insteon_ui.protocol.address import InsteonAddress
 from insteon_ui.protocol.definitions import make_message
@@ -47,10 +49,11 @@ def test_parse_modem_aldb_record():
     assert r.addr == InsteonAddress("11.22.33") and r.data == [1, 2, 3]
 
 
-def test_parse_device_id_ok():
+@pytest.mark.parametrize("command", [0x01, 0x02])  # 0x02: from a remote or a sensor
+def test_parse_device_id_ok(command):
     m = make_message("StandardMessageReceived")
     m.set_byte("messageFlags", 0x80)  # broadcast
-    m.set_byte("command1", 0x01)
+    m.set_byte("command1", command)
     m.set_address("toAddress", InsteonAddress("01.20.41"))  # devcat.subcat.fw
     m.set_byte("command2", 0x45)  # hardware
     info = parse.parse_device_id(m)
@@ -69,5 +72,5 @@ def test_parse_device_id_not_broadcast():
 def test_parse_device_id_wrong_cmd():
     m = make_message("StandardMessageReceived")
     m.set_byte("messageFlags", 0x80)
-    m.set_byte("command1", 0x02)  # not the ID broadcast
+    m.set_byte("command1", 0x04)  # not the ID broadcast
     assert parse.parse_device_id(m) is None

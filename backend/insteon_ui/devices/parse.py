@@ -49,12 +49,16 @@ def parse_modem_aldb_record(msg: Msg) -> LinkRecord:
     return LinkRecord(0, addr, link_type, group, data)
 
 
+#: command1 of an ID reply. Devices that only control others, like remotes, send 0x02.
+ID_BROADCASTS = (0x01, 0x02)
+
+
 def parse_device_id(msg: Msg) -> DeviceInfo | None:
     """Parse a broadcast device-ID reply (getId): devcat/subcat/firmware/hardware.
 
     Returns ``None`` if this message is not the broadcast ID reply.
     """
-    if not (msg.is_broadcast() and (msg.get_byte("command1") & 0xFF) == 0x01):
+    if not (msg.is_broadcast() and msg.get_byte("command1") in ID_BROADCASTS):
         return None
     addr = msg.get_address("toAddress")
     return DeviceInfo(dev_cat=addr.high, sub_cat=addr.middle,
