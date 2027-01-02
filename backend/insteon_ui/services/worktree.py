@@ -116,3 +116,38 @@ def diff(working: list[LogicalLink], baseline: list[LogicalLink]) -> list[dict]:
         if k not in wmap:
             ops.append({"action": "remove", "link": bl})
     return ops
+
+
+def missed(known: list[LogicalLink], got: list[LogicalLink]) -> list[LogicalLink]:
+    """The links in ``known`` that an incomplete read didn't get. A device can hold copies of
+    a link, so each one it got stands for one only: the same, or else one with its key."""
+    left = [(link.key(), link.data) for link in got]
+    changed = []
+    for link in known:
+        if (link.key(), link.data) in left:
+            left.remove((link.key(), link.data))
+        else:
+            changed.append(link)
+    keys = [key for key, _ in left]
+    gone = []
+    for link in changed:
+        if link.key() in keys:
+            keys.remove(link.key())
+        else:
+            gone.append(link)
+    return gone
+
+
+def rebase(working: list[LogicalLink], old: list[LogicalLink],
+           new: list[LogicalLink]) -> list[LogicalLink]:
+    """The device holds ``new``, not ``old``: carry the user's changes over to it.
+
+    Without this, a link the user has never seen would count as one to remove, and one
+    that is gone from the device as one to add. A change to a link that is gone is dropped."""
+    if new == old:
+        return working
+    edits = {op["link"].key(): op for op in diff(working, old)}
+    held = {link.key() for link in new}
+    return ([link for link in new if link.key() not in edits]
+            + [op["link"] for key, op in edits.items()
+               if op["action"] == "add" or (op["action"] == "modify" and key in held)])

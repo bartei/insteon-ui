@@ -132,3 +132,12 @@ def test_responder_identity_includes_the_button():
     assert [(o["action"], o["link"].data[2]) for o in ops] == [("remove", 4)]
     assert led_b.matches("4c.07.49", 1, False) and led_b.matches("4C.07.49", 1, False, 4)
     assert not led_b.matches("4C.07.49", 1, False, 1)
+
+
+def test_missed_counts_copies():
+    a, b, c = (LogicalLink("11.22.33", 1, False, [level, 28, 1]) for level in (255, 100, 0))
+    other = LogicalLink("44.55.66", 2, True, [0, 0, 2])
+    assert worktree.missed([a, b, b, other], [b]) == [a, b, other]
+    assert worktree.missed([a, b, other], [other, b, a]) == []
+    assert worktree.missed([a, b], [b, c]) == []  # one was changed on the device
+    assert worktree.missed([a, b], [b, b, b]) == []
