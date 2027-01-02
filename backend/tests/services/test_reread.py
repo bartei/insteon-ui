@@ -58,9 +58,9 @@ async def test_a_failed_read_keeps_the_saved_list_and_unsaved_edits(manager, lam
 
 async def test_an_incomplete_list_is_continued(manager, lamp):
     mgr, _ = manager
-    whole = lamp.records
-    lamp.records = whole[:1]  # the end mark doesn't come through
+    whole = [link(0xFFF, HUB), link(0xFF7, FAN), link(0xFEF, HUB, 2), (0xFE7, *STOP)]
+    lamp.records = whole[:3]  # the end mark doesn't come through
     assert not (await mgr.read_device("lamp"))["sane"]
-    lamp.records = whole[1:]  # and the next time, only the end mark does
+    lamp.records = [whole[0], *whole[2:]]  # and the next time, the second link doesn't
     res = await mgr.read_device("lamp")
-    assert res["sane"] and linked(mgr) == {"11.11.11"}
+    assert res["sane"] and linked(mgr) == {"11.11.11", "55.66.77"}
