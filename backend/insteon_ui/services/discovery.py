@@ -13,7 +13,7 @@ async def discover(conn: HubConnection, modem: Modem,
                    known: dict[str, str] | None = None) -> list[dict]:
     """Return the distinct device addresses referenced by the modem's ALDB."""
     known = known or {}
-    db = await aldb_service.read_modem_db(conn, modem)
+    db = await aldb_service.read_modem_db_stable(conn, modem)
     addrs = sorted({str(r.addr) for r in db.get_active_records_as_array()})
     return [{"address": a, "name": known.get(a)} for a in addrs]
 

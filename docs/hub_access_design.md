@@ -22,7 +22,7 @@ replies, or truncates them mid-message. Observed on 2026-12-14:
   cleared (`0xAA`/`0xA2` instead of `0xE2`/`0xEA`). Whether the overlapping sends
   caused this is unproven. Two of the flipped records were never written by the
   app, which overlap alone doesn't explain. The lock removes the variable;
-  `read_modem_db_stable` (two agreeing walks) stays as defence in depth.
+  `read_modem_db_stable` (two agreeing reads) stays as defence in depth.
 
 The per-request `_io_lock` in the transport only makes single HTTP calls atomic.
 An operation is a *sequence* of sends and replies, so it needs a lock one level
@@ -99,6 +99,6 @@ answer "busy"/"unknown"; no data changes.
 2. Sim: a status request fired during a hub write returns `level: null`, and the
    write's re-read is unaffected.
 3. Real hub: run a write with the devices page open (status polling). The log
-   shows no `0x62` sends between the write's `0x6F`/`0x69`/`0x6A` commands.
+   shows no `0x62` sends between the write's `0x6F`/`0x75`/`0x69`/`0x6A` commands.
 4. Real hub: Kitchen Counter g2 — rewrite with nothing else running and check
    whether the controller flag sticks.

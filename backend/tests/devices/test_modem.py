@@ -68,6 +68,7 @@ def test_info_and_walk_msgs():
     assert m.get_im_config_msg().name == "GetIMConfig"
     assert m.get_first_all_link_record_msg().name == "GetFirstALLLinkRecord"
     assert m.get_next_all_link_record_msg().name == "GetNextALLLinkRecord"
+    assert m.read_memory_msg(0x1FFF).data.hex() == "02751ff8"
 
 
 def _modem_with_db():

@@ -128,6 +128,9 @@ class InsteonManager:
     # --- lifecycle -------------------------------------------------------
     async def connect(self) -> None:
         self.conn = HubConnection(self._make_stream())
+        for dev in (self.modem, *self.devices.values()):
+            if isinstance(dev, Modem):  # it can be another hub now
+                dev.memory_top, dev.memory_misses = None, 0
         self.conn.add_listener(self.eventlog.record)  # inbound
         self.conn.on_send = self.eventlog.record       # outbound
         self.conn.add_listener(
@@ -381,20 +384,25 @@ class InsteonManager:
         return await control.scene_off(self._require_conn(), self.modem, group)
 
     # --- ALDB ------------------------------------------------------------
+    async def _read_modem(self, modem: Modem) -> DB:
+        """The hub's own links, read until two reads agree: a single one can be wrong."""
+        async with self._fast_poll():
+            return await aldb_service.read_modem_db_stable(self._require_conn(), modem)
+
     @hub_op("long")
     async def read_aldb(self, name: str) -> DB:
         dev = self.get_device(name)
         conn = self._require_conn()
         if isinstance(dev, Modem):
-            return await aldb_service.read_modem_db(conn, dev)
+            return await self._read_modem(dev)
         return await aldb_service.read_device_db(conn, dev)
 
     async def _add_side(self, dev: Device, other: Device, group: int,
                         controller: bool, data) -> int:
         conn = self._require_conn()
         if isinstance(dev, Modem):
-            # a garbled read would mis-count the deletes plan_write sends: agree first
-            dev.db = await aldb_service.read_modem_db_stable(conn, dev)
+            # a garbled read would mis-count the deletes plan_write sends
+            dev.db = await self._read_modem(dev)
             self._autosnapshot({dev.name: dev.db})
             msg = (dev.add_controller_msg(other.address, group) if controller
                    else dev.add_responder_msg(other.address, group, data))
@@ -410,7 +418,7 @@ class InsteonManager:
                            controller: bool) -> int:
         conn = self._require_conn()
         if isinstance(dev, Modem):
-            await aldb_service.read_modem_db(conn, dev)
+            dev.db = await self._read_modem(dev)
             msgs = dev.plan_remove_device(other.address)
             if msgs:
                 self._autosnapshot({dev.name: dev.db})
@@ -454,7 +462,7 @@ class InsteonManager:
         dev = self.get_device(device)
         conn = self._require_conn()
         if isinstance(dev, Modem):
-            await aldb_service.read_modem_db(conn, dev)
+            dev.db = await self._read_modem(dev)
             msgs = dev.plan_remove_device(address)
             if msgs:
                 self._autosnapshot({dev.name: dev.db})
@@ -486,7 +494,7 @@ class InsteonManager:
         dev = self.get_device(device)
         conn = self._require_conn()
         if isinstance(dev, Modem):
-            await aldb_service.read_modem_db(conn, dev)
+            dev.db = await self._read_modem(dev)
             msgs = [dev.delete_first_record_msg(address, group)]
             self._autosnapshot({dev.name: dev.db})
             return await aldb_service.apply_modem_msgs(conn, msgs)
@@ -501,7 +509,8 @@ class InsteonManager:
     @hub_op("long")
     async def discover(self) -> list[dict]:
         known = {str(d.address): name for name, d in self.devices.items()}
-        return await discovery.discover(self._require_conn(), self.modem, known)
+        async with self._fast_poll():
+            return await discovery.discover(self._require_conn(), self.modem, known)
 
     @hub_op("long")
     async def autodiscover(self) -> dict:
@@ -511,7 +520,7 @@ class InsteonManager:
         from ..devices import catalog
         from ..devices.base import Device
         conn = self._require_conn()
-        db = await aldb_service.read_modem_db(conn, self.modem)
+        db = await self._read_modem(self.modem)
         candidates = sorted({str(r.addr) for r in db.get_active_records_as_array()})
         existing = {str(d.address).upper() for d in self.config.devices}
         logger.info("autodiscover: modem DB has {} record(s), {} distinct address(es); "
@@ -545,10 +554,9 @@ class InsteonManager:
     @hub_op("long")
     async def snapshot(self) -> dict[str, DB]:
         """Read the modem ALDB fresh; include each device's last-read ALDB."""
-        conn = self._require_conn()
         dbs: dict[str, DB] = {}
         if self.modem is not None:
-            dbs[self.modem.name] = await aldb_service.read_modem_db(conn, self.modem)
+            dbs[self.modem.name] = await self._read_modem(self.modem)
         for name, dev in self.devices.items():
             if dev is self.modem:
                 continue
@@ -581,7 +589,7 @@ class InsteonManager:
         if modem_db is None:
             return 0
         conn = self._require_conn()
-        await aldb_service.read_modem_db(conn, self.modem)  # snapshot current first
+        self.modem.db = await self._read_modem(self.modem)  # snapshot current first
         self._autosnapshot({self.modem.name: self.modem.db})
         msgs = self.modem.plan_restore(modem_db)
         return await aldb_service.apply_modem_msgs(conn, msgs)
@@ -929,7 +937,7 @@ class InsteonManager:
         dev = self.devices[name]
         try:
             if isinstance(dev, Modem):
-                db = await aldb_service.read_modem_db_stable(conn, dev)
+                db = await self._read_modem(dev)
                 self.raw_dbs[name] = db
                 complete = True
             else:
@@ -1224,10 +1232,20 @@ class InsteonManager:
         start = time.monotonic()
         done = 0
         summary = []
+        failed = None
+
+        async def write(name: str, on_progress) -> int:
+            nonlocal failed
+            try:
+                return await self._write_device_links(name, on_progress)
+            except aldb_service.ModemReadError as e:  # the other devices can still be written
+                failed = e
+                return 0
+
         async with self._fast_poll():
             for name in names:
                 self._publish_progress("write", done, grand_total, name, start)
-                n = await self._write_device_links(
+                n = await write(
                     name, on_progress=lambda i, _t, _b=done, _n=name:
                         self._publish_progress("write", _b + i, grand_total, _n, start))
                 summary.append({"name": name, "writes": n, "expected": pending[name]})
@@ -1236,6 +1254,11 @@ class InsteonManager:
                 done += pending[name]
         self._publish_progress("write", grand_total, grand_total, None, start)
         self._save_worktree()
+        if failed is not None:
+            others = [n for n in names if not isinstance(self.devices[n], Modem)]
+            written = sum(not self.device_pending(n) for n in others)
+            raise aldb_service.ModemReadError(
+                f"{failed} ({written} of {len(others)} other devices were written)") from failed
         return {"devices": summary}
 
     @hub_op("long")
@@ -1247,11 +1270,13 @@ class InsteonManager:
         expected = self.device_pending(name)
         start = time.monotonic()
         self._publish_progress("write", 0, max(expected, 1), name, start)
-        async with self._fast_poll():
-            n = await self._write_device_links(
-                name, on_progress=lambda i, _t: self._publish_progress(
-                    "write", i, max(expected, 1), name, start))
-        self._publish_progress("write", max(expected, 1), max(expected, 1), None, start)
+        try:
+            async with self._fast_poll():
+                n = await self._write_device_links(
+                    name, on_progress=lambda i, _t: self._publish_progress(
+                        "write", i, max(expected, 1), name, start))
+        finally:  # the UI shows the progress until it is done
+            self._publish_progress("write", max(expected, 1), max(expected, 1), None, start)
         audit.info("WRITE {}: {}/{} applied, {} still pending", name, n, expected,
                    self.device_pending(name))
         self._save_worktree()
@@ -1270,8 +1295,8 @@ class InsteonManager:
         total = len(ops)
         written = 0
         if isinstance(dev, Modem):
-            # a garbled read would mis-count the deletes plan_write sends: agree first
-            dev.db = await aldb_service.read_modem_db_stable(conn, dev)
+            # a garbled read would mis-count the deletes plan_write sends
+            dev.db = await self._read_modem(dev)
             self._autosnapshot({dev.name: dev.db})
             # diff against what the hub holds NOW, not the stored baseline (which may
             # be stale or from an earlier garbled read)
@@ -1291,7 +1316,7 @@ class InsteonManager:
             # Re-read the modem so the baseline reflects its ACTUAL state, not an
             # optimistic copy of the working set; what still differs stays pending,
             # and only the changes that really landed count as written.
-            dev.db = await aldb_service.read_modem_db_stable(conn, dev)
+            dev.db = await self._read_modem(dev)
             self.raw_dbs[name] = dev.db
             self.baseline[name] = self._copy_links(worktree.links_from_db(dev.db))
             self._save_raw_dbs()

@@ -44,8 +44,8 @@ gate is the ported logic.
 ### Test strategy: simulated hub only (no live-hardware suite).
 - A `SimulatedHub` implements the same `IOStream` byte interface and models a small in-memory
   Insteon network (modem + simulated devices, each with its own ALDB). It answers PLM commands
-  (`0x60/0x62/0x69/0x6a/0x6f/0x64/0x65…`) and, for extended peek/poke (`0x2f`) and command
-  queries, produces faithful `0x50/0x51/0x57` replies. This lets us drive **every** ported
+  (`0x60/0x62/0x69/0x6a/0x6f/0x75/0x64/0x65…`) and, for extended peek/poke (`0x2f`) and command
+  queries, produces faithful `0x50/0x51/0x57/0x59` replies. This lets us drive **every** ported
   device operation — read ALDB, add/remove/modify link records, on/off, scene broadcast — end
   to end, deterministically, in unit tests.
 - No physical hub is required for CI. (If real hardware is ever wired up, the same
@@ -135,8 +135,8 @@ backend/insteon_ui/
                        ordered list of poke ops (offset+record). Ports the reference
                        DBBuilderListener algorithms (LinkRecordAdder/Remover, OnLevel,
                        DeviceRemover, MoveRecord, AddressReplacer, LastN) as pure functions.
-    parse.py           parse inbound Msgs -> LinkRecord/state (device 0x51, modem 0x57,
-                       getId, status); end-of-list completeness predicate.
+    parse.py           parse inbound Msgs -> LinkRecord/state (device 0x51, modem
+                       0x57/0x59, getId, status); end-of-list completeness predicate.
     commands.py        message builders: peek/poke ALDB write (0x2f) + ALDB query;
                        shared std/ext command helpers.
     light.py dimmer.py switch.py keypad.py   Phase-1 device classes (build Msgs + planners)

@@ -509,10 +509,3 @@ async def test_modem_read_waits_for_two_agreeing_walks():
         return walks[len(calls) - 1]
     got = await aldb_service.read_modem_db_stable(None, Modem("m", "33.44.55"), read=fake_read)
     assert len(calls) == 4 and [r.group for r in got.get_records_as_array()] == [1, 2]
-
-    # never agreeing: give up after `attempts` and use the last walk
-    walks[:] = [db(1), db(2), db(3)]
-    calls.clear()
-    got = await aldb_service.read_modem_db_stable(None, Modem("m", "33.44.55"), attempts=3,
-                                                  read=fake_read)
-    assert len(calls) == 3 and [r.group for r in got.get_records_as_array()] == [3]

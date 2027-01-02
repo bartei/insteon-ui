@@ -62,6 +62,10 @@ class SimulatedHub(IOStream):
         #: positions freed by deletes; like a real PLM, the next add reuses the
         #: lowest one, so a new record can sit BEFORE older ones with its address
         self._free_slots: list[int] = []
+        #: a busy hub: the replies to this many writes are held back, and then
+        #: delivered all at once with the reply to the write after them
+        self.stalled_writes = 0
+        self._held = bytearray()
         self._out = bytearray()
         self._reader = MsgReader(Direction.TO_MODEM)
         self._cursor = 0
@@ -104,10 +108,16 @@ class SimulatedHub(IOStream):
             if msg is None:
                 break
             self._handle(msg)
+        if self.stalled_writes:
+            self.stalled_writes -= 1
 
     # --- reply plumbing --------------------------------------------------
     def _emit(self, msg: Msg) -> None:
-        self._out.extend(msg.data)
+        self._held.extend(msg.data)
+        if self.stalled_writes:
+            return
+        self._out.extend(self._held)
+        self._held.clear()
         self._data_ready.set()
 
     def _emit_std_recv(self, from_addr, to_addr, flags, c1, c2) -> None:
@@ -320,6 +330,25 @@ class SimulatedHub(IOStream):
             reply.set_byte("ACK/NACK", 0x15)
             self._emit(reply)
 
+    def _h_read_memory(self, msg: Msg) -> None:
+        reply = make_message("ReadMemoryReply")
+        found = make_message("DatabaseRecordFound")
+        for m in (reply, found):
+            m.set_byte("memHigh", msg.get_byte("memHigh"))
+            m.set_byte("memLow", msg.get_byte("memLow"))
+        reply.set_byte("ACK/NACK", 0x06)
+        self._emit(reply)
+        bottom = msg.get_byte("memHigh") << 8 | msg.get_byte("memLow")
+        slot = (0x1FF8 - bottom) // 8  # records go down from 0x1FFF; past the last: zeros
+        if 0 <= slot < len(self.modem_records):
+            rec = self.modem_records[slot]
+            found.set_byte("RecordFlags", rec.flags | 0x82)
+            found.set_byte("ALLLinkGroup", rec.group)
+            found.set_address("LinkAddr", rec.addr)
+            for i in (1, 2, 3):
+                found.set_byte(f"LinkData{i}", rec.data[i - 1] & 0xFF)
+        self._emit(found)
+
     def _h_start_linking(self, msg: Msg) -> None:
         reply = make_message("StartALLLinkingReply")
         reply.set_byte("LinkCode", msg.get_byte("LinkCode"))
@@ -351,6 +380,7 @@ _DISPATCH = {
     0x6F: SimulatedHub._h_manage_record,
     0x69: SimulatedHub._h_get_first,
     0x6A: SimulatedHub._h_get_next,
+    0x75: SimulatedHub._h_read_memory,
     0x64: SimulatedHub._h_start_linking,
     0x65: SimulatedHub._h_cancel_linking,
 }
