@@ -11,7 +11,9 @@ session.
 ## The fact this rests on
 
 The 2014 hub (2245) **clears its reply ring on every `/3` send**; see
-`transport/hub2014.py`, where `write()` resets `_buffer_idx` to 0 after each send.
+`transport/hub2014.py`, where `write()` resets `_buffer_idx` to 0 after each send
+that got an answer (after one that didn't, the next poll works out whether the ring
+was cleared).
 So any send while another operation is waiting for replies destroys those
 replies, or truncates them mid-message. Observed on 2026-12-14:
 
