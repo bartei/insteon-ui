@@ -1,3 +1,7 @@
+import itertools
+
+import pytest
+
 from insteon_ui.devices import links
 from insteon_ui.devices.linkdb import DB
 from insteon_ui.protocol.address import InsteonAddress
@@ -122,3 +126,48 @@ def test_find_active_record_still_available(sane_db):
     search = LinkRecord(0, InsteonAddress("11.22.33"), 0xE2, 1, [0, 0, 0])
     found = sane_db.find_active_record(search)
     assert found is not None and found.group == 1
+
+
+HUB, END, FREE = "4C.07.49", ("00.00.00", 0x00, 0, [0, 0, 0]), ("11.22.33", 0x22, 7, [0, 0, 0])
+
+
+def _link(group, addr="11.22.33"):
+    return (addr, 0xE2, group, [0, 0, group])
+
+
+@pytest.mark.parametrize("rows", [
+    [_link(1, HUB), _link(2), _link(3), END],
+    [_link(2), _link(1, HUB), FREE, _link(3), END],
+    [_link(1, HUB), FREE, _link(2), END, END],  # an append that was cut short
+    [_link(1, HUB), _link(2, HUB), _link(3), _link(4), _link(5), END],
+])
+def test_slot_writes_can_stop_anywhere(rows):
+    """Every way to rearrange the rows, stopped after every write."""
+    top = 0x0FFF
+    for wanted in itertools.permutations(rows):
+        db = DB()
+        for i, row in enumerate(rows):
+            db.add_record(rec(top - 8 * i, *row))
+        now = list(rows)
+        changes = [rec(top - 8 * i, *row) for i, row in enumerate(wanted) if row != rows[i]]
+        ordered = links.order_slot_writes(db, changes, HUB)
+        assert len(ordered) == len(changes)
+        for r in ordered:
+            now[(top - r.offset) // 8] = (str(r.addr), r.type, r.group, r.data)
+            assert END in now
+            # still complete, so it can go on, unless the only hub link has to be saved first
+            if r is not ordered[-1] and wanted[-1] != END and wanted[-1] != _link(1, HUB):
+                assert now[-1] == END
+            in_use = wanted[:wanted.index(END)]  # the device doesn't see the others
+            assert sum(row[1] & 0x80 > 0 and row not in now for row in in_use) <= 1
+            if not any(row[0] == HUB for row in now):  # only if the user moved it below the end
+                assert not any(row[0] == HUB for row in in_use)
+        assert now == list(wanted)
+
+
+def test_slot_writes_close_a_gap_without_losing_a_link():
+    db = DB()
+    for i, row in enumerate([_link(1), FREE, _link(3), END]):
+        db.add_record(rec(0x0FFF - 8 * i, *row))
+    changes = [rec(0x0FE7, *FREE), rec(0x0FEF, *END), rec(0x0FF7, *_link(3))]
+    assert links.order_slot_writes(db, changes, HUB) == changes[::-1]

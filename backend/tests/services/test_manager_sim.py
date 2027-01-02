@@ -130,6 +130,53 @@ async def test_slot_write_orders_hub_first_stop_last(manager, monkeypatch):
     assert (order[-1][1] & 0x02) == 0         # stop record written last
 
 
+async def test_a_slot_write_that_stops_can_be_repeated(manager, monkeypatch):
+    """Swapping the last link with the end mark: the device always has an end mark."""
+    from insteon_ui.services import aldb_service
+    mgr, sim = manager
+    await _seed_sane_lamp(mgr, sim)
+    write, sent = aldb_service.apply_device_plan, []
+
+    async def second_is_lost(conn, device, ops, **kw):
+        sent.append(ops[0].offset)
+        return await write(conn, device, ops, **kw) if len(sent) != 2 else 0
+
+    monkeypatch.setattr(aldb_service, "apply_device_plan", second_is_lost)
+    changes = [
+        {"offset": "0x0ff7", "addr": "00.00.00", "group": 0, "type": 0x00, "data": [0, 0, 0]},
+        {"offset": "0x0fef", "addr": "55.66.77", "group": 5, "type": 0xA2, "data": [255, 28, 1]}]
+    res = await mgr.write_aldb_slots("lamp", changes)
+    assert res["written"] == 1 and res["failed"] == ["0x0fef"]
+    assert [r[1] for r in sim.devices["22.33.44"].dump_order()] == [0xE2, 0x00, 0x00]
+    assert mgr.aldb_rows("lamp")["complete"]  # the page lets the user write again
+
+    res = await mgr.write_aldb_slots("lamp", changes[1:])
+    assert res["written"] == 1 and res["failed"] == []
+    assert [r[1] for r in sim.devices["22.33.44"].dump_order()] == [0xE2, 0x00, 0xA2]
+    assert mgr.aldb_rows("lamp")["count"] == 2 and mgr.aldb_rows("lamp")["complete"]
+    assert (await mgr.read_device("lamp"))["sane"]
+
+
+async def test_a_slot_write_stops_at_the_first_failure(manager, monkeypatch):
+    from insteon_ui.services import aldb_service
+    mgr, sim = manager
+    await _seed_sane_lamp(mgr, sim)
+    before = sim.devices["22.33.44"].dump_order()
+    write, sent = aldb_service.apply_device_plan, []
+
+    async def first_is_lost(conn, device, ops, **kw):
+        sent.append(ops[0].offset)
+        return await write(conn, device, ops, **kw) if len(sent) != 1 else 0
+
+    monkeypatch.setattr(aldb_service, "apply_device_plan", first_is_lost)
+    res = await mgr.write_aldb_slots("lamp", [
+        {"offset": 0x0FFF, "addr": "55.66.77", "group": 5, "type": 0xA2, "data": [255, 28, 1]},
+        {"offset": 0x0FF7, "addr": "11.11.11", "group": 1, "type": 0xE2, "data": [0, 0, 1]}])
+    assert sent == [0x0FF7]  # the hub's link is stored twice before the other one goes
+    assert res["written"] == 0 and res["failed"] == [0x0FF7, 0x0FFF]
+    assert sim.devices["22.33.44"].dump_order() == before
+
+
 async def test_slot_write_refuses_without_sane_read(manager):
     import pytest
     mgr, sim = manager

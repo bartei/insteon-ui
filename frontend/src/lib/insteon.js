@@ -115,3 +115,10 @@ const DEVICE_ICONS = {
 export function deviceIcon(product, model) {
   return DEVICE_ICONS[product] || DEVICE_ICONS[model] || 'device_hub'
 }
+
+// Raw slot editor: the rows after a write, with the changes that weren't written put
+// back, so that "Write again" has something to write.
+export function keepUnwritten(rows, edited, failed) {
+  const left = new Map(edited.filter((r) => failed.includes(r.offset)).map((r) => [r.offset, r]))
+  return rows.map((r) => left.get(r.offset) || r)
+}

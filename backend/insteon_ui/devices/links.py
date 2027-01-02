@@ -10,6 +10,7 @@ Faithful port of the ``DBBuilderListener`` subclasses in ``python/device.py``.
 
 from __future__ import annotations
 
+from collections import Counter
 from collections.abc import Sequence
 
 from ..protocol.address import InsteonAddress
@@ -137,6 +138,40 @@ def plan_move_record(db: DB, from_offset: int, to_offset: int) -> list[LinkRecor
     if old is None or new is None:
         return []
     return [LinkRecord(new.offset, old.addr, old.type, old.group, list(old.data))]
+
+
+def order_slot_writes(db: DB, recs: Sequence[LinkRecord],
+                      hub: InsteonAddress | str) -> list[LinkRecord]:
+    """Order raw slot changes so that it does the least harm if they stop halfway.
+
+    There is always an end mark, or the device reads on through whatever lies below. The old
+    one goes last: without it the saved list looks incomplete, and can't be written again.
+    A record is overwritten once it is stored in its new slot. If records only trade places,
+    one has to go first: never the last one to the hub, or the device stops obeying the app."""
+    hub = InsteonAddress(hub)
+    slots = {r.offset: r for r in db.get_records_as_array()}
+
+    def content(rec: LinkRecord) -> tuple:
+        return rec.addr, rec.type, rec.group, tuple(rec.data)
+
+    def harm(rec: LinkRecord) -> tuple[bool, ...]:
+        old = slots.get(rec.offset)
+        is_end = old is not None and not old.is_high_water()
+        lost = old is not None and old.is_valid() and stored[content(old)] == 1
+        return (is_end and rec.is_high_water() and end_marks == 1,
+                lost and old.addr == hub and hub_links == 1, is_end, lost,
+                not rec.is_high_water(), rec.addr != hub)
+
+    left, ordered = list(recs), []
+    while left:
+        stored = Counter(content(r) for r in slots.values())
+        end_marks = sum(not r.is_high_water() for r in slots.values())
+        hub_links = sum(r.is_valid() and r.addr == hub for r in slots.values())
+        rec = min(left, key=harm)
+        left.remove(rec)
+        ordered.append(rec)
+        slots[rec.offset] = rec
+    return ordered
 
 
 def plan_replace_device(db: DB, old_addr: InsteonAddress | str,

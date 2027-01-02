@@ -134,6 +134,12 @@ class DB:
         self.records.pop(rec.offset, None)
         self.add_record(rec, allow_duplicates=False)
 
+    def drop_below_end(self) -> None:
+        """Forget what lies below the first end mark. The device doesn't look there, and
+        with it the list would never count as complete again."""
+        end = next((r.offset for r in self.get_records_as_array() if not r.is_high_water()), 0)
+        self.records = {off: recs for off, recs in self.records.items() if off >= end}
+
     def remove_address(self, addr: InsteonAddress | str) -> None:
         search = LinkRecord(0, InsteonAddress(addr), 0, 0, [0, 0, 0])
         for rec in self.find_active_records(search, match_address=True,

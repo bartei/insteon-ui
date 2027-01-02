@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest'
-import { ledToPct, pctToLed, hasLeds, LED_MIN, LED_MAX } from '../src/lib/insteon.js'
+import { ledToPct, pctToLed, hasLeds, LED_MIN, LED_MAX, keepUnwritten } from '../src/lib/insteon.js'
 
 describe('LED brightness mapping', () => {
   it('maps the device range 0..127 linearly onto 0..100 %', () => {
@@ -20,5 +20,16 @@ describe('LED brightness mapping', () => {
   it('knows which models have LEDs', () => {
     expect(['2477D', '2477S', '2487S'].every(hasLeds)).toBe(true)
     expect(hasLeds('2413U')).toBe(false)
+  })
+})
+
+describe('slot editor', () => {
+  it('keeps the changes that were not written', () => {
+    const rows = [{ offset: '0x0ff7', group: 0 }, { offset: '0x0fef', group: 0 }]
+    const edited = [{ offset: '0x0ff7', group: 0 }, { offset: '0x0fef', group: 5 }]
+    expect(keepUnwritten(rows, edited, ['0x0fef'])).toEqual(edited)
+    expect(keepUnwritten(rows, edited, [])).toEqual(rows)
+    // after a complete write the slots below the end mark are gone
+    expect(keepUnwritten(rows.slice(0, 1), edited, [])).toEqual(rows.slice(0, 1))
   })
 })

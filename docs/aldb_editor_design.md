@@ -18,13 +18,21 @@ compaction — packing active records up and moving the STOP record up).
 ## Safety model for the write (the whole point)
 The record whose loss breaks everything is the **hub/modem link** — lose it and the
 device becomes unreachable, so you can't even finish or retry. Rules:
-- **Write hub-record destinations FIRST**, confirming each ACK, before any offset that
-  currently holds a hub record is overwritten. Because ALDB duplicates are harmless,
-  the hub link is present in ≥1 slot at every instant.
-- **Write the STOP record LAST** (it truncates the DB — everything below it goes dead),
-  so no kept record is cut off before it has been relocated above the stop.
-- Order: (1) offsets whose NEW content is a hub link → (2) other changed offsets →
-  (3) the offset whose NEW content is the STOP record.
+- **The device always has an end mark.** Without one it reads on through whatever lies below, a
+  Read never completes, and the editor stays locked. So an old STOP record is only overwritten
+  once the new one is stored, and last of all: until then the saved list counts as complete, and
+  the rest can be written again.
+- **A record is overwritten once it is stored in its new slot**, if the change allows it. Because
+  ALDB duplicates are harmless, nothing is lost then if the write stops.
+- **If records only trade places, one has to go first.** That is never the last hub link:
+  another record waits in the page meanwhile. It only gives way if the user moves it below the STOP
+  record, where the device doesn't see it anyway.
+- `order_slot_writes` picks the order: each time the write that does the least harm if it is the
+  last one.
+- **Stop at the first slot that isn't confirmed**, because the next ones rely on it. The page keeps
+  what wasn't written, so that **Write** sends just that again.
+- **After a complete write, forget the slots below the STOP record.** With them the saved list
+  doesn't end with a STOP record, and would never count as complete again.
 - Poke = `make_set_record_msg`; verify ACK per record; run under `_fast_poll`.
 - **Backup first**; **refuse** to write if the current cached read isn't sane (never
   edit from a partial read); honour safe mode (`read_only`).
@@ -56,7 +64,7 @@ swap round-trips exactly. Hub row = `addr == modem_address`.
 - `changed(row)` = content ≠ original at that offset → coloured row (teal add-ish /
   amber move). Pending count in the header.
 - **Write** button (disabled unless editsEnabled + changes): posts changed slots,
-  warns on partial, then re-reads to confirm.
+  warns on partial and keeps the unwritten rows, then refreshes from the cache.
 
 ## Files
 - backend: `services/aldb_service.py` (row `type`), `services/manager.py`
@@ -66,7 +74,7 @@ swap round-trips exactly. Hub row = `addr == modem_address`.
 ## Verify
 1. Diagnose opens instantly from cache when data is present; Run again reads.
 2. Drag-swap two rows → both highlight; header shows 2 pending.
-3. Write with a hub row moved: hub destination poked first, stop last (assert order
-   in a sim test); device keeps a hub link throughout.
+3. Write stopped after any slot, for every way to rearrange a short list: the device keeps an
+   end mark and the hub link (unit test).
 4. Refuses to write from a non-sane read / in safe mode.
 5. pytest + build green.

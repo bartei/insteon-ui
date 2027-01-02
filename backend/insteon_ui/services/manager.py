@@ -22,6 +22,7 @@ from ..config import AppConfig, DeviceConfig
 from ..devices import registry
 from ..devices.base import Device
 from ..devices.linkdb import DB, LinkRecord
+from ..devices.links import order_slot_writes
 from ..devices.modem import Modem
 from ..logging_setup import audit
 from ..protocol.address import InsteonAddress
@@ -1049,11 +1050,10 @@ class InsteonManager:
     async def write_aldb_slots(self, name: str, slots: list[dict]) -> dict:
         """Write raw ALDB slot changes safely (interactive editor / compaction).
 
-        Each slot is ``{offset, addr, group, type, data}``. Ordering guarantees the
-        device is never orphaned or prematurely truncated: hub-link destinations
-        first (a hub link is always present — ALDB duplicates are harmless), then
-        other records, then any STOP record last (it truncates the DB). Backs up
-        first, refuses to run without a complete (sane) read, honours safe mode."""
+        Each slot is ``{offset, addr, group, type, data}``. ``order_slot_writes`` picks
+        an order that is safe to stop in, and the first slot that isn't confirmed stops
+        it: the rest is returned as failed, to be written again. Backs up first, refuses
+        to run without a complete (sane) read, honours safe mode."""
         self._guard_writable()
         dev = self.get_device(name)
         conn = self._require_conn()
@@ -1062,32 +1062,28 @@ class InsteonManager:
             raise ValueError(
                 "refusing to edit the ALDB: no complete (sane) read for this device — "
                 "Read it fully first")
-        modem = str(self.config.modem_address).upper()
         self._autosnapshot({dev.name: db})
-
-        def is_hub(s: dict) -> bool:
-            return str(s["addr"]).upper() == modem
-
-        def is_stop(s: dict) -> bool:
-            return (int(s["type"]) & 0x02) == 0  # high-water bit clear = end marker
-
-        ordered = ([s for s in slots if is_hub(s) and not is_stop(s)]
-                   + [s for s in slots if not is_hub(s) and not is_stop(s)]
-                   + [s for s in slots if is_stop(s)])
+        names, recs = {}, []  # the offsets as the caller wrote them
+        for s in slots:
+            offset = int(s["offset"], 16) if isinstance(s["offset"], str) else int(s["offset"])
+            names[offset] = s["offset"]
+            recs.append(LinkRecord(offset, InsteonAddress(s["addr"]), int(s["type"]),
+                                   int(s["group"]), [int(x) for x in s["data"]]))
+        ordered = order_slot_writes(db, recs, self.config.modem_address)
         written, failed = 0, []
         start = time.monotonic()
         async with self._fast_poll():
-            for i, s in enumerate(ordered):
-                offset = int(s["offset"], 16) if isinstance(s["offset"], str) else int(s["offset"])
-                rec = LinkRecord(offset, InsteonAddress(s["addr"]), int(s["type"]),
-                                 int(s["group"]), [int(x) for x in s["data"]])
-                if await aldb_service.apply_device_plan(conn, dev, [rec], retries=5, timeout=3.0):
+            for i, rec in enumerate(ordered):
+                if not failed and await aldb_service.apply_device_plan(
+                        conn, dev, [rec], retries=5, timeout=3.0):
                     db.put_record(rec)
                     written += 1
                 else:
-                    failed.append(s["offset"])
+                    failed.append(names[rec.offset])
                 self._publish_progress("write", i + 1, len(ordered), name, start)
         self._publish_progress("write", len(ordered), len(ordered), None, start)
+        if not failed:
+            db.drop_below_end()
         dev.db = db
         self.raw_dbs[name] = db
         self._save_raw_dbs()

@@ -234,7 +234,7 @@
             <q-icon name="warning" /> This read is incomplete — Read the device fully before editing/writing.
           </q-banner>
           <q-banner dense class="bg-blue-1 text-blue-10" style="font-size: 12px">
-            <q-icon name="drag_indicator" /> Drag a row by its handle onto another to swap the two records. Hub links are written first, the STOP record last.
+            <q-icon name="drag_indicator" /> Drag a row by its handle onto another to swap the two records. If a slot can't be written, the rest waits, and you can write again.
           </q-banner>
           <q-separator />
           <q-card-section class="q-pa-none" style="max-height: 52vh; overflow: auto">
@@ -293,7 +293,7 @@ import {
   filterRecords, filterHub, decorateEdges, highlightNodes, rankRecords, assignSides,
   devicesWithoutHubLink, isHubModel, placeLabels, FILTER_MODES,
 } from '@/lib/graph'
-import { RAMP_OPTIONS, parseGroup, parseButton, pctToLevel, levelToPct, describeRecord, deviceIcon } from '@/lib/insteon'
+import { RAMP_OPTIONS, parseGroup, parseButton, pctToLevel, levelToPct, describeRecord, deviceIcon, keepUnwritten } from '@/lib/insteon'
 
 const store = useInsteonStore()
 const route = useRoute()
@@ -614,6 +614,7 @@ async function writeSlots() {
     offset: r.offset, addr: r.addr, group: r.group, type: r.type, data: r.data,
   }))
   if (!slots.length) return
+  const edited = editRows.value
   writingSlots.value = true
   try {
     const res = await store.writeAldbSlots(selected.value, slots)
@@ -628,6 +629,7 @@ async function writeSlots() {
     if (cached.loaded) {
       setDiag({ device: selected.value, complete: cached.complete, count: cached.count,
                 stop_offset: cached.stop_offset, rows: cached.rows, cached: true })
+      editRows.value = keepUnwritten(editRows.value, edited, d.failed || [])
     }
     await store.readAldb(selected.value)  // keep the graph/working view roughly in sync
   } catch { /* surfaced by global toast */ } finally { writingSlots.value = false }

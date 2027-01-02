@@ -170,6 +170,14 @@ def test_put_record_replaces_at_offset(sane_db):
     assert sane_db.has_offset(0x0FE7)
 
 
+def test_drop_below_end(sane_db):
+    records = sane_db.get_records_as_array()
+    sane_db.put_record(rec(0x0FE7, "aa.bb.cc", 0x22, 3, [0, 0, 3]))
+    assert not sane_db.is_sane()
+    sane_db.drop_below_end()
+    assert sane_db.is_sane() and sane_db.get_records_as_array() == records
+
+
 def test_save_and_load(tmp_path, sane_db):
     path = tmp_path / "db.txt"
     n = sane_db.save(str(path))
