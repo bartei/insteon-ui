@@ -1,6 +1,7 @@
 import pytest
 
 from insteon_ui.config import AppConfig, HubConfig
+from insteon_ui.protocol.address import InsteonAddress
 from insteon_ui.services.manager import InsteonManager
 
 
@@ -47,6 +48,33 @@ async def test_streaming_read_accumulates_and_completes(manager):
     db2, complete2 = await aldb_service.read_device_db_streaming(
         mgr.conn, dev, budget=5.0, seed=seed)
     assert complete2 is True and db2.get_number_of_records() == 2
+
+
+async def _seed_controller(mgr, sim):
+    """The lamp controls the fan's first button, linked by hand: data 3 28 5."""
+    sim.devices["22.33.44"].records = [
+        (0x0FFF, 0xE2, 5, InsteonAddress("55.66.77"), [3, 28, 5]),
+        (0x0FF7, 0x00, 0, InsteonAddress("00.00.00"), [0, 0, 0])]
+    await mgr.read_device("lamp")
+
+
+async def test_changed_data_of_a_controller_record_is_written(manager):
+    mgr, sim = manager
+    await _seed_controller(mgr, sim)
+    mgr.edit_upsert_record("lamp", "55.66.77", 5, True, [0, 0, 5])
+    result = await mgr.write_device("lamp")
+    assert result["writes"] == 1 and mgr.device_pending("lamp") == 0
+    assert sim.devices["22.33.44"].dump_order()[0] == (
+        0x0FFF, 0xE2, 5, InsteonAddress("55.66.77"), [0, 0, 5])
+
+
+async def test_linking_another_button_leaves_the_controller_record_alone(manager):
+    mgr, sim = manager
+    await _seed_controller(mgr, sim)
+    mgr.edit_link("lamp", "fan", 5, responder_data=[255, 28, 3])
+    assert mgr.device_pending("lamp") == 0 and mgr.device_pending("fan") == 1
+    mgr.edit_link("lamp", "fan", 5, controller_data=[0, 0, 5])  # unless it is asked for
+    assert mgr.device_pending("lamp") == 1
 
 
 async def test_revert_device_discards_edits(manager):

@@ -1119,7 +1119,10 @@ class InsteonManager:
                   controller_data=None, responder_data=None) -> None:
         caddr = str(self.get_device(controller).address)
         raddr = str(self.get_device(responder).address)
-        self._offline_add(controller, raddr, group, True, controller_data or [0, 0, group])
+        # one controller record serves every button of the responder: leave its data alone
+        if controller_data or not any(link.matches(raddr, group, True)
+                                      for link in self.working.get(controller, [])):
+            self._offline_add(controller, raddr, group, True, controller_data or [0, 0, group])
         self._offline_add(responder, caddr, group, False, responder_data or [255, 28, 1])
         audit.info("EDIT link {} -> {} g{}", controller, responder, group)
         self._save_worktree()
@@ -1336,8 +1339,10 @@ class InsteonManager:
                         if link.controller
                         else dev.plan_add_responder(link.addr, link.group, link.data))
             elif act == "modify":
-                plan = dev.plan_set_onlevel_responder(
-                    link.addr, link.group, link.data[0], link.data[1], link.data[2])
+                plan = (dev.plan_set_controller_data(link.addr, link.group, link.data)
+                        if link.controller
+                        else dev.plan_set_onlevel_responder(
+                            link.addr, link.group, link.data[0], link.data[1], link.data[2]))
             else:
                 plan = (dev.plan_remove_controller(link.addr, link.group)
                         if link.controller

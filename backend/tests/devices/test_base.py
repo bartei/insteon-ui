@@ -47,3 +47,4 @@ def test_planner_wrappers(sane_db):
     assert len(d.plan_remove_last_records(1)) == 1
     assert len(d.plan_nuke()) == 2
     assert len(d.plan_set_onlevel_responder("44.55.66", 1, 100)) == 1
+    assert [r.data for r in d.plan_set_controller_data("11.22.33", 1, [0, 0, 1])] == [[0, 0, 1]]

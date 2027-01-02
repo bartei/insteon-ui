@@ -112,6 +112,10 @@ class Device:
     def plan_nuke(self) -> list[LinkRecord]:
         return links.plan_remove_last_records(self.db, -1)
 
+    def plan_set_controller_data(self, addr: InsteonAddress | str, group: int,
+                                 data: Sequence[int]) -> list[LinkRecord]:
+        return links.plan_modify_onlevel(self.db, addr, group, *data, is_controller=True)
+
     def plan_set_onlevel_responder(self, addr: InsteonAddress | str, group: int,
                                    level: int, ramprate: int = 28,
                                    button: int = 1) -> list[LinkRecord]:
